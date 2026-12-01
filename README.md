@@ -64,6 +64,7 @@ All under **Tether** in the Command Palette; most also live in the status-bar me
 | **Pair with Different Servers…** | Replace the saved pairing with different host(s) and remote folders. |
 | **Add Remote Server…** | While connected, pair another server with this folder. If both sides have files, merge them the same way as the first connect. |
 | **Change Folder…** | While connected, point one server at a different remote folder and sync again. Deletes the old remote folder by default (`tether.cleanupOldRemoteOnChangeFolder`). |
+| **Restart Syncing…** | While connected, clear local sync agreement for all paired servers and reconcile again like a first connect (merge unique files; review differing ones). |
 | **Remote Terminal** | Shell on a paired server (pick the host when several are connected). |
 | **Toggle Remote View** | Show or hide a second Explorer root over the remote folder. With several servers, pick which to open; already-open ones are not opened again. Hiding the last root restores your original single-folder workspace. |
 | **Upload… / Download…** | One-shot copy of chosen paths. |

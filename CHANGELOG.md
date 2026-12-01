@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Restart Syncing…** clears local agreement manifests for all paired servers and re-runs ordered first-connect merge/conflict review (useful after a mass local rework that would otherwise mirror stale deletes).
+
 ## 0.5.0 — 2026-11-26
 
 - First sync with many one-sided files streams one gzip archive over the open SSH channel (pack and extract overlap; no temp `.tgz` on either side). Local listing walks directories in parallel; remote listing falls back through GNU find, GNU `stat`, and BSD `stat` in one round trip. After the archive lands, only the destination is rescanned.

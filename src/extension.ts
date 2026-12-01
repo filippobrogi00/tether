@@ -87,6 +87,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     'tether.pairWithDifferent': pairWithDifferent,
     'tether.addRemoteServer': () => addRemoteServer(),
     'tether.changeFolder': () => changeFolder(),
+    'tether.restartSyncing': () => restartSyncing(),
     'tether.openTerminal': () => withSession((s) => s.openTerminal()),
     'tether.toggleSync': () => withSession((s) => (s.state === 'paused' ? s.resume() : s.pause())),
     'tether.reconnect': () => withSession((s) => s.start(true)),
@@ -574,6 +575,77 @@ async function changeFolder(session?: Session): Promise<void> {
   }
 }
 
+/**
+ * Clear agreement manifests for all paired servers and reconcile like a first connect.
+ */
+async function restartSyncing(session?: Session): Promise<void> {
+  const run = async (s: Session): Promise<void> => {
+    if (s.state === 'paused') {
+      void vscode.window.showInformationMessage('Sync is paused. Resume it before restarting sync.');
+      return;
+    }
+    if (s.state === 'stopped' || s.state === 'offline' || s.state === 'connecting') {
+      void vscode.window.showInformationMessage('Reconnect this folder before restarting sync.');
+      return;
+    }
+    if (s.state === 'syncing') {
+      void vscode.window.showInformationMessage('Wait until the current sync finishes, then restart syncing.');
+      return;
+    }
+
+    const live = s.peers.filter((p) => p.conn && !p.conn.closed && p.remoteRoot);
+    if (live.length === 0) {
+      void vscode.window.showInformationMessage('Reconnect this folder before restarting sync.');
+      return;
+    }
+
+    const servers = live.map((p) => `${p.ref.target}:${p.remoteRoot}`).join('\n');
+    const go = 'Restart Syncing';
+    const choice = await vscode.window.showWarningMessage(
+      'Clear sync agreement and start over?',
+      {
+        modal: true,
+        detail:
+          `Tether will forget what was last agreed for:\n${servers}\n\n` +
+          `Files stay on both sides. Differing files are listed so you can keep the local or server copy, ` +
+          `the same way as the first connect.`,
+      },
+      go,
+    );
+    if (choice !== go) return;
+
+    let needsMerge = !isEmptyDir(s.localRoot);
+    if (needsMerge) {
+      let anyRemoteHasFiles = false;
+      for (const peer of live) {
+        const entries = await peer.conn!.readdir(peer.remoteRoot).catch(() => []);
+        if (entries.length > 0) {
+          anyRemoteHasFiles = true;
+          break;
+        }
+      }
+      needsMerge = anyRemoteHasFiles;
+    }
+    if (needsMerge && !(await confirmRestartMerge(s.localRoot, live.map((p) => p.ref.target).join(', ')))) {
+      return;
+    }
+
+    await s.restartSyncing();
+  };
+
+  if (!session) {
+    await withSession(run);
+    return;
+  }
+  try {
+    await run(session);
+  } catch (err) {
+    if (err instanceof UserCancelled) return;
+    shared.log.error((err as Error).message);
+    void vscode.window.showErrorMessage(`Tether: ${(err as Error).message}`);
+  }
+}
+
 /** Start from the server: pick a remote folder, get a local working copy, open it. */
 async function openRemote(): Promise<void> {
   const target = await pickTarget(bindings);
@@ -614,6 +686,22 @@ async function confirmMerge(localDir: string, remote: string): Promise<boolean> 
       modal: true,
       detail:
         `${localDir}\nand\n${remote}\n\nTether will merge them: a file that exists on only one side is copied ` +
+        `to the other, identical files are left alone, and files that differ are listed so you can choose. ` +
+        `Nothing is deleted or overwritten without asking.`,
+    },
+    go,
+  );
+  return choice === go;
+}
+
+async function confirmRestartMerge(localDir: string, servers: string): Promise<boolean> {
+  const go = 'Merge and Continue';
+  const choice = await vscode.window.showWarningMessage(
+    'Both sides already contain files',
+    {
+      modal: true,
+      detail:
+        `${localDir}\nand\n${servers}\n\nTether will merge them again: a file that exists on only one side is copied ` +
         `to the other, identical files are left alone, and files that differ are listed so you can choose. ` +
         `Nothing is deleted or overwritten without asking.`,
     },
@@ -681,6 +769,11 @@ async function showMenu(): Promise<void> {
           label: '$(folder) Change Folder…',
           description: 'point this server at a different remote folder',
           run: () => changeFolder(s),
+        },
+        {
+          label: '$(history) Restart Syncing…',
+          description: 'clear agreement and review differing files again',
+          run: () => restartSyncing(s),
         },
         {
           label: s.state === 'paused' ? '$(debug-continue) Toggle Sync' : '$(debug-pause) Toggle Sync',

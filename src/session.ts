@@ -6,6 +6,7 @@ import { allRemotes, Binding, bindingFromRemotes, Bindings, RemoteRef } from './
 import { Connection, UserCancelled } from './core/connection';
 import { DEFAULT_IGNORES, IgnoreRules } from './core/ignore';
 import { KnownHosts } from './core/knownHosts';
+import { deleteManifest } from './core/manifest';
 import { SyncEngine } from './core/syncEngine';
 import { remoteRemove } from './core/transfer';
 import { ConflictPolicy, Logger, SyncResult } from './core/types';
@@ -385,6 +386,52 @@ export class Session implements vscode.Disposable {
   }
 
   /**
+   * Clear every peer's agreement manifest, rebuild engines, and reconcile like a
+   * first connect so differing files go through conflict review again.
+   */
+  async restartSyncing(): Promise<void> {
+    if (this.disposed) return;
+    if (this.state === 'stopped' || this.state === 'paused' || this.state === 'offline' || this.state === 'connecting') {
+      throw new Error('Reconnect this folder before restarting sync.');
+    }
+    if (this.state === 'syncing' || this.busy > 0) {
+      throw new Error('Wait until the current sync finishes, then restart syncing.');
+    }
+
+    const live = this.peers.filter((p) => p.conn && !p.conn.closed);
+    if (live.length === 0) throw new Error('No server is connected.');
+
+    this.setState('connecting', 'Restarting sync…');
+    clearInterval(this.pollTimer);
+
+    try {
+      for (const peer of live) {
+        await deleteManifest(this.manifestPathFor(peer));
+        peer.engine = this.createEngine(peer, peer.conn!);
+        await peer.engine.init();
+        peer.initialSyncPending = true;
+      }
+      this.pending.clear();
+      this.knownConflicts = 0;
+      this.shared.log.info(`Restarted sync for ${this.localRoot} (${live.length} server${live.length > 1 ? 's' : ''})`);
+
+      this.syncStrategy = 'ordered';
+      this.orderedIndex = 0;
+      this.activePeerIndex = 0;
+      await this.orderedSyncFrom(0);
+      if (!this.disposed) this.startPolling();
+    } catch (err) {
+      if (!this.disposed && this.livePeers().length) {
+        this.settle();
+        this.startPolling();
+      } else if (!this.disposed) {
+        this.setState('error', (err as Error).message);
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Windows creates new files with CRLF line endings, which break shell scripts
    * and many tools on Linux servers. For paired folders, default new files to LF
    * (only if the user has not chosen something themselves).
@@ -502,8 +549,8 @@ export class Session implements vscode.Disposable {
 
   // ---- engine wiring -------------------------------------------------------
 
-  private createEngine(peer: RemotePeer, conn: Connection): SyncEngine {
-    const session = this;
+  /** Path of the agreement JSON for this peer (same rules as createEngine). */
+  private manifestPathFor(peer: RemotePeer): string {
     const storage = this.shared.context.globalStorageUri.fsPath;
     // Single-remote, and the primary of a folder that later gained a server, keep the
     // legacy manifest id (local path only) so an existing pairing does not cold-start.
@@ -513,10 +560,15 @@ export class Session implements vscode.Disposable {
     const legacyPrimary = index === 0 && (this.peers.length === 1 || this.binding.primaryLegacyManifest === true);
     const idKey = legacyPrimary ? this.localRoot : `${this.localRoot}\0${peer.ref.target}\0${peer.ref.remoteDir}`;
     const id = crypto.createHash('sha1').update(idKey).digest('hex').slice(0, 16);
+    return path.join(storage, 'manifests', `${id}.json`);
+  }
+
+  private createEngine(peer: RemotePeer, conn: Connection): SyncEngine {
+    const session = this;
     return new SyncEngine(conn, {
       localRoot: this.localRoot,
       remoteRoot: peer.remoteRoot,
-      manifestFile: path.join(storage, 'manifests', `${id}.json`),
+      manifestFile: this.manifestPathFor(peer),
       log: this.shared.log,
       sshTarget: peer.ref.target,
       loadIgnore: () =>

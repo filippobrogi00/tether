@@ -33,3 +33,12 @@ export async function saveManifest(file: string, key: string, manifest: Manifest
   await fs.promises.writeFile(tmp, JSON.stringify(data));
   await fs.promises.rename(tmp, file);
 }
+
+/** Drop agreement state so the next init loads an empty manifest (cold start). */
+export async function deleteManifest(file: string): Promise<void> {
+  try {
+    await fs.promises.unlink(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}

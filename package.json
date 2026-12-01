@@ -73,6 +73,11 @@
         "category": "Tether"
       },
       {
+        "command": "tether.restartSyncing",
+        "title": "Restart Syncing\u2026",
+        "category": "Tether"
+      },
+      {
         "command": "tether.openTerminal",
         "title": "Remote Terminal",
         "category": "Tether"
