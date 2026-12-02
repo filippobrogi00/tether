@@ -58,7 +58,6 @@ test('build output and caches are skipped; source trees are not', () => {
     'src/App/bin/App.exe',
     'Cargo.toml',
     'Cargo.lock',
-    '.env',
     'public/index.html',
     'vendor/lib.php',
     'lib/app.js',
@@ -66,6 +65,39 @@ test('build output and caches are skipped; source trees are not', () => {
     'README.md',
   ];
   for (const rel of kept) assert.ok(!ig.ignoresPath(rel), rel);
+});
+
+test('hidden files and directories are skipped, except .vscode', () => {
+  const ig = defaults();
+  const skipped = [
+    '.env',
+    '.gitignore',
+    '.github/workflows/ci.yml',
+    'src/.env',
+    '.vscode/.secret',
+    'src/.vscode/.secret',
+    '.vscodeignore',
+  ];
+  for (const rel of skipped) assert.ok(ig.ignoresPath(rel), rel);
+
+  const kept = [
+    '.vscode/settings.json',
+    '.vscode/launch.json',
+    '.vscode/tasks.json',
+    'src/.vscode/tasks.json',
+    'pkg/app/.vscode/extensions.json',
+  ];
+  for (const rel of kept) assert.ok(!ig.ignoresPath(rel), rel);
+
+  assert.strictEqual(entryWillSync('.vscode', true, ig), true);
+  assert.strictEqual(entryWillSync('.github', true, ig), false);
+  assert.strictEqual(entryWillSync('.env', false, ig), false);
+
+  const opted = new IgnoreRules(DEFAULT_IGNORES, { include: ['.github', '.env'] });
+  assert.ok(!opted.ignoresPath('.github/workflows/ci.yml'));
+  assert.ok(!opted.ignoresPath('.github/.hidden'));
+  assert.ok(!opted.ignoresPath('.env'));
+  assert.ok(opted.ignoresPath('src/.env'));
 });
 
 test('.git is never synced, even when a connect choice tries to include it', () => {

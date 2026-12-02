@@ -47,7 +47,7 @@ Use Tether when you hit `GLIBC_2.28 not found`, quota-eating `~/.vscode-server`,
 - **Two-way sync** — local changes push on edit; remote changes pull after terminal commands, on focus, and about once a minute.
 - **Multi-server** — pair one local folder with several remotes. First connect resolves conflicts per server in order; later syncs run in parallel. **Add Remote Server…** pairs another server after you are already connected, with the same merge. More than two remotes can be slow.
 - **Conflicts without silent overwrite** — keep local, keep that server’s copy, keep both, or merge text in the editor. Review labels name the server.
-- **Connect picks** — choose top-level folders before the first sync; build/cache dirs and `.git` stay out by default.
+- **Connect picks** — choose top-level folders before the first sync; build/cache dirs, hidden files, and `.git` stay out by default. `.vscode` is included.
 - **Remote Terminal** — shell on the server (tmux/screen when available). With multiple remotes, pick which host; the panel is named after it.
 - **Remote View, Upload / Download, Relay** — browse the remote tree, copy one-off paths, or move files between two remotes.
 - **Port forwarding** — reach a server port at `localhost`.

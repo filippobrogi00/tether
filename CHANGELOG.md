@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Hidden files and directories are not synced. The default ignore list skips every name that starts with `.` (`.*`), except `.vscode/`, so workspace settings still sync. A hidden file inside `.vscode` stays skipped. **Connect Folder…** leaves hidden items unchecked; `.vscode` starts checked, and any other top-level hidden file or folder can be checked back on. If `tether.ignore` is already set in your settings, reset it to pick up the new default.
 - **Restart Syncing…** clears local agreement manifests for all paired servers and re-runs ordered first-connect merge/conflict review (useful after a mass local rework that would otherwise mirror stale deletes).
 
 ## 0.5.0 — 2026-11-26

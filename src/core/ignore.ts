@@ -41,6 +41,10 @@ export const VOLATILE_GIT_PATTERNS = [
  * sync. The matcher is case-insensitive, so `src/debug` must not use a global
  * `Debug/` rule. SDK-style .NET output is covered by `obj/` and `bin/Debug`.
  *
+ * `.*` skips every hidden file and directory at any depth. `!.vscode/` comes
+ * after it so that directory is still walked; a hidden file inside `.vscode`
+ * still matches `.*`.
+ *
  * Keep this list identical to the `tether.ignore` default in `package.json`.
  */
 export const DEFAULT_IGNORES = [
@@ -251,6 +255,10 @@ export const DEFAULT_IGNORES = [
   'CMakeCache.txt',
   '.flutter-plugins',
   '.flutter-plugins-dependencies',
+
+  // After every other rule: `!.vscode/` only wins if it follows `.*`.
+  '.*',
+  '!.vscode/',
 ];
 
 /** Top-level names chosen in Connect Folder. */

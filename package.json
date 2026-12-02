@@ -396,16 +396,18 @@
             ".stylelintcache",
             "CMakeCache.txt",
             ".flutter-plugins",
-            ".flutter-plugins-dependencies"
+            ".flutter-plugins-dependencies",
+            ".*",
+            "!.vscode/"
           ],
           "scope": "resource",
-          "markdownDescription": "Files and folders that are never synced, in `.gitignore` syntax. The default skips dependency folders, virtual environments, and build and cache directories (`build/`, `target/`, `dist/`, `out/`, and the language-specific caches in the list below). You can also put patterns in a `.tetherignore` or `.connectignore` file in the project root. **Connect Folder\u2026** lists the top-level files and folders first, with build output, caches, and `.git` unchecked, so you can change that for this project before connecting. `.git/` is always skipped; Tether initializes a repository on the server from your local origin instead."
+          "markdownDescription": "Files and folders that are never synced, in `.gitignore` syntax. The default skips hidden files and directories (`.*`) except `.vscode/`, plus dependency folders, virtual environments, and build and cache directories (`build/`, `target/`, `dist/`, `out/`, and the language-specific caches in the list below). You can also put patterns in a `.tetherignore` or `.connectignore` file in the project root. **Connect Folder\u2026** lists the top-level files and folders first, with hidden items, build output, caches, and `.git` unchecked, and `.vscode` checked, so you can change that for this project before connecting. `.git/` is always skipped; Tether initializes a repository on the server from your local origin instead."
         },
         "tether.respectGitignore": {
           "type": "boolean",
           "default": false,
           "scope": "resource",
-          "markdownDescription": "Also skip everything listed in the project's root `.gitignore`. Off by default because ignored files such as `.env` are often needed on the server."
+          "markdownDescription": "Also skip everything listed in the project's root `.gitignore`. Off by default so a gitignored file that is not already in `tether.ignore` still syncs. Hidden files such as `.env` are already skipped by the default ignore list."
         },
         "tether.maxFileSizeMB": {
           "type": "number",

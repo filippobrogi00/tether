@@ -164,7 +164,8 @@ function compareEntries(a: LocalEntry, b: LocalEntry): number {
 
 /**
  * Checkboxes for the top-level files and folders of `localRoot`.
- * Checked items are synced. Build output, caches, and `.git` start unchecked.
+ * Checked items are synced. Build output, caches, hidden files, and `.git` start unchecked.
+ * `.vscode` starts checked.
  * Cancel returns undefined. An empty folder returns an empty selection without a prompt.
  */
 export async function pickRootSyncSelection(
