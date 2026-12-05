@@ -27,7 +27,7 @@ ext install filippobrogi00.tether-sync
 ```
 
 1. Click **Tether** in the status bar, or run **Tether: Connect Folder…**.
-2. The first time: choose what to sync, then one server — or multiple servers (your local folder is the hub) — and pick the remote folder(s). Later, Connect Folder reconnects to that pairing.
+2. For each server, choose **Use last sync settings** (the remote folder and the files you included last time) or **Start fresh** (keep the files on this computer, keep the files on the server, or merge both sides). A folder that is already paired offers the same choice for that pairing.
 3. Continuous two-way sync starts; no config file to write.
 
 ## Why Tether
@@ -45,9 +45,9 @@ Use Tether when you hit `GLIBC_2.28 not found`, quota-eating `~/.vscode-server`,
 ## Features
 
 - **Two-way sync** — local changes push on edit; remote changes pull after terminal commands, on focus, and about once a minute.
-- **Multi-server** — pair one local folder with several remotes. First connect resolves conflicts per server in order; later syncs run in parallel. **Add Remote Server…** pairs another server after you are already connected, with the same merge. More than two remotes can be slow.
+- **Multi-server** — pair one local folder with several remotes. First connect resolves conflicts per server in order; later syncs run in parallel. **Add Remote Server…** pairs another server after you are already connected and asks for that server's last sync settings or a fresh start. More than two remotes can be slow.
 - **Conflicts without silent overwrite** — keep local, keep that server’s copy, keep both, or merge text in the editor. Review labels name the server.
-- **Connect picks** — choose top-level folders before the first sync; build/cache dirs, hidden files, and `.git` stay out by default. `.vscode` is included.
+- **Connect picks** — for each server, reuse the last sync settings or start fresh and choose which side's files to keep (or merge). A fresh start lists top-level folders first; build/cache dirs, hidden files, and `.git` stay out by default. `.vscode` is included.
 - **Remote Terminal** — shell on the server (tmux/screen when available). With multiple remotes, pick which host; the panel is named after it.
 - **Remote View, Upload / Download, Relay** — browse the remote tree, copy one-off paths, or move files between two remotes.
 - **Port forwarding** — reach a server port at `localhost`.
@@ -60,9 +60,9 @@ All under **Tether** in the Command Palette; most also live in the status-bar me
 
 | Command | What it does |
 |---|---|
-| **Connect Folder…** | Pair a local folder with one or more server folders and start sync. If this folder is already paired, reconnects to the saved hosts and folders. |
+| **Connect Folder…** | Pair a local folder with one or more server folders and start sync. Choose the last sync settings for that server, or start fresh and decide which side's files to keep. If this folder is already paired, the same choice reconnects or replaces the previous agreement. |
 | **Pair with Different Servers…** | Replace the saved pairing with different host(s) and remote folders. |
-| **Add Remote Server…** | While connected, pair another server with this folder. If both sides have files, merge them the same way as the first connect. |
+| **Add Remote Server…** | While connected, pair another server with this folder. Choose that server's last sync settings or start fresh and decide which side's files to keep. |
 | **Change Folder…** | While connected, point one server at a different remote folder and sync again. Deletes the old remote folder by default (`tether.cleanupOldRemoteOnChangeFolder`). |
 | **Restart Syncing…** | While connected, clear local sync agreement for all paired servers and reconcile again like a first connect (merge unique files; review differing ones). |
 | **Remote Terminal** | Shell on a paired server (pick the host when several are connected). |

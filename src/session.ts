@@ -2,11 +2,12 @@ import * as crypto from 'crypto';
 import * as net from 'net';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { allRemotes, Binding, bindingFromRemotes, Bindings, RemoteRef } from './bindings';
+import { allRemotes, Binding, bindingFromRemotes, Bindings, FreshStart, RemoteRef } from './bindings';
 import { Connection, UserCancelled } from './core/connection';
 import { DEFAULT_IGNORES, IgnoreRules } from './core/ignore';
 import { KnownHosts } from './core/knownHosts';
 import { deleteManifest } from './core/manifest';
+import { pendingDeleteMessage } from './core/planner';
 import { SyncEngine } from './core/syncEngine';
 import { remoteRemove } from './core/transfer';
 import { ConflictPolicy, Logger, SyncResult } from './core/types';
@@ -67,6 +68,34 @@ function mergeResults(parts: SyncResult[]): SyncResult {
   return out;
 }
 
+/** Path of the agreement JSON for one remote. `legacyPrimary` keeps the original single-server id (local path only). */
+export function agreementManifestPath(
+  storageDir: string,
+  localRoot: string,
+  target: string,
+  remoteDir: string,
+  legacyPrimary: boolean,
+): string {
+  const idKey = legacyPrimary ? localRoot : `${localRoot}\0${target}\0${remoteDir}`;
+  const id = crypto.createHash('sha1').update(idKey).digest('hex').slice(0, 16);
+  return path.join(storageDir, 'manifests', `${id}.json`);
+}
+
+function mirrorOf(mode: FreshStart | undefined): 'local' | 'remote' | undefined {
+  if (mode === 'keepLocal') return 'local';
+  if (mode === 'keepRemote') return 'remote';
+  return undefined;
+}
+
+function readFresh(raw: Record<string, FreshStart> | undefined): Map<string, FreshStart> | undefined {
+  if (!raw) return undefined;
+  const out = new Map<string, FreshStart>();
+  for (const [target, mode] of Object.entries(raw)) {
+    if (mode === 'keepLocal' || mode === 'keepRemote' || mode === 'merge') out.set(target, mode);
+  }
+  return out.size ? out : undefined;
+}
+
 /**
  * One local folder kept in sync with one or more remote folders.
  * Owns connections, engines, the file watcher, timers and reconnect logic.
@@ -111,6 +140,8 @@ export class Session implements vscode.Disposable {
   private syncStrategy: SyncStrategy = 'parallel';
   /** Next peer index to reconcile in ordered mode. */
   private orderedIndex = 0;
+  /** Targets whose next reconcile should discard the previous agreement. */
+  private freshByTarget?: Map<string, FreshStart>;
 
   constructor(
     readonly folder: vscode.WorkspaceFolder,
@@ -169,12 +200,16 @@ export class Session implements vscode.Disposable {
     interactive: boolean,
     existing?: Connection | Connection[],
     strategy: SyncStrategy = 'parallel',
+    fresh?: Record<string, FreshStart>,
   ): Promise<void> {
     if (this.disposed) return;
     clearTimeout(this.retryTimer);
     this.syncStrategy = strategy;
     this.orderedIndex = 0;
     this.activePeerIndex = 0;
+    if (fresh) this.freshByTarget = readFresh(fresh);
+    else if (!this.freshByTarget) this.freshByTarget = readFresh(this.binding.freshStart);
+    if (this.freshByTarget?.size) this.syncStrategy = 'ordered';
 
     const adopted = Array.isArray(existing) ? existing : existing ? [existing] : [];
     const labels = this.peers.map((p) => p.ref.target).join(', ');
@@ -202,8 +237,10 @@ export class Session implements vscode.Disposable {
         const live = conn;
         live.once('close', () => this.onConnectionLost(peer, live));
         peer.remoteRoot = live.resolvePath(peer.ref.remoteDir);
+        const mode = this.freshByTarget?.get(peer.ref.target);
+        if (mode && !peer.engine) await deleteManifest(this.manifestPathFor(peer));
         if (peer.engine) peer.engine.setConnection(live);
-        else peer.engine = this.createEngine(peer, live);
+        else peer.engine = this.createEngine(peer, live, mirrorOf(mode));
         await peer.engine.init();
         this.shared.log.info(`Connected: ${this.localRoot}  <->  ${peer.ref.target}:${peer.remoteRoot}`);
       }
@@ -227,7 +264,7 @@ export class Session implements vscode.Disposable {
    * this server is merged on its own, and conflicts pause the pass until they are resolved.
    * `existing` is a connection the wizard already opened (closed on failure).
    */
-  async attachRemote(ref: RemoteRef, existing?: Connection): Promise<void> {
+  async attachRemote(ref: RemoteRef, existing?: Connection, fresh?: FreshStart): Promise<void> {
     if (this.disposed) {
       existing?.close();
       return;
@@ -258,10 +295,18 @@ export class Session implements vscode.Disposable {
       }
       peer.conn = conn;
       peer.remoteRoot = conn.resolvePath(ref.remoteDir);
+      const previousFresh = this.binding.freshStart;
+      if (fresh) {
+        this.freshByTarget ??= new Map();
+        this.freshByTarget.set(ref.target, fresh);
+        this.binding.freshStart = { ...(previousFresh ?? {}), [ref.target]: fresh };
+      }
       // Not inserted yet, so this is not the legacy primary; the manifest id is per-remote.
-      peer.engine = this.createEngine(peer, conn);
+      if (fresh) await deleteManifest(this.manifestPathFor(peer));
+      peer.engine = this.createEngine(peer, conn, mirrorOf(fresh));
       await peer.engine.init();
     } catch (err) {
+      if (fresh) this.forgetFresh(ref.target);
       peer.conn?.close();
       if (!this.disposed && this.livePeers().length) this.settle();
       throw err;
@@ -278,6 +323,7 @@ export class Session implements vscode.Disposable {
       this.peers.pop();
       if (wasSingle) delete this.binding.primaryLegacyManifest;
       this.binding.extraRemotes = previousExtras;
+      if (fresh) this.forgetFresh(ref.target);
       peer.conn?.close();
       peer.conn = undefined;
       if (!this.disposed && this.livePeers().length) this.settle();
@@ -551,21 +597,23 @@ export class Session implements vscode.Disposable {
 
   // ---- engine wiring -------------------------------------------------------
 
-  /** Path of the agreement JSON for this peer (same rules as createEngine). */
   private manifestPathFor(peer: RemotePeer): string {
-    const storage = this.shared.context.globalStorageUri.fsPath;
+    const index = this.peers.indexOf(peer);
     // Single-remote, and the primary of a folder that later gained a server, keep the
     // legacy manifest id (local path only) so an existing pairing does not cold-start.
     // A folder that was paired with several servers at once uses a per-remote id for each.
     // A peer not in the list yet is a server being added; it is never that primary.
-    const index = this.peers.indexOf(peer);
     const legacyPrimary = index === 0 && (this.peers.length === 1 || this.binding.primaryLegacyManifest === true);
-    const idKey = legacyPrimary ? this.localRoot : `${this.localRoot}\0${peer.ref.target}\0${peer.ref.remoteDir}`;
-    const id = crypto.createHash('sha1').update(idKey).digest('hex').slice(0, 16);
-    return path.join(storage, 'manifests', `${id}.json`);
+    return agreementManifestPath(
+      this.shared.context.globalStorageUri.fsPath,
+      this.localRoot,
+      peer.ref.target,
+      peer.ref.remoteDir,
+      legacyPrimary,
+    );
   }
 
-  private createEngine(peer: RemotePeer, conn: Connection): SyncEngine {
+  private createEngine(peer: RemotePeer, conn: Connection, mirror?: 'local' | 'remote'): SyncEngine {
     const session = this;
     return new SyncEngine(conn, {
       localRoot: this.localRoot,
@@ -608,15 +656,24 @@ export class Session implements vscode.Disposable {
         this.detail = `${peer.ref.target}: ${detail}`;
         this.changed.fire();
       },
-      confirmDeletes: async (count, sample) => {
-        const go = `Delete ${count} Files`;
+      confirmDeletes: async (pending) => {
+        const samples: string[] = [];
+        if (pending.sampleRemote.length) samples.push('In remote:', ...pending.sampleRemote);
+        if (pending.sampleLocal.length) samples.push('In local:', ...pending.sampleLocal);
+        const go =
+          pending.deleteRemote > 0 && pending.deleteLocal > 0
+            ? 'Delete These Files'
+            : pending.deleteRemote > 0
+              ? 'Delete on Server'
+              : 'Delete Locally';
         const choice = await vscode.window.showWarningMessage(
-          `Tether (${peer.ref.target}) is about to delete ${count} files to mirror deletions from the other side.`,
-          { modal: true, detail: `For example:\n${sample.join('\n')}\n\nChoose Cancel to pause syncing and review.` },
+          pendingDeleteMessage(peer.ref.target, pending),
+          { modal: true, detail: `${samples.join('\n')}\n\nChoose Cancel to pause syncing and review.` },
           go,
         );
         return choice === go;
       },
+      initialMirror: mirror,
       onProgress: (done, total) => {
         if (total > 3) {
           this.detail = `${peer.ref.target}: syncing ${done}/${total}`;
@@ -650,7 +707,8 @@ export class Session implements vscode.Disposable {
       if (!peer.engine || !peer.conn || peer.conn.closed) continue;
       this.orderedIndex = i;
       this.activePeerIndex = i;
-      await this.run(() => peer.engine!.reconcile(), undefined, `Syncing with ${peer.ref.target}…`);
+      await this.run(() => peer.engine!.reconcile(), undefined, `Syncing with ${peer.ref.target}…`, true);
+      if (this.state === 'paused' || this.state === 'stopped') return;
       peer.initialSyncPending = false;
       if ((peer.engine?.conflicts.size ?? 0) > 0) {
         this.settle();
@@ -667,7 +725,7 @@ export class Session implements vscode.Disposable {
     if (peers.length === 0) return;
     if (peers.length === 1) {
       this.activePeerIndex = this.peers.indexOf(peers[0]);
-      await this.run(() => peers[0].engine!.reconcile(), undefined, `Syncing with ${peers[0].ref.target}…`);
+      await this.run(() => peers[0].engine!.reconcile(), undefined, `Syncing with ${peers[0].ref.target}…`, true);
       return;
     }
     await this.run(
@@ -687,10 +745,11 @@ export class Session implements vscode.Disposable {
       },
       undefined,
       `Syncing ${peers.length} servers…`,
+      true,
     );
   }
 
-  private async run(job: () => Promise<SyncResult>, paths?: string[], leadDetail?: string): Promise<void> {
+  private async run(job: () => Promise<SyncResult>, paths?: string[], leadDetail?: string, trackFresh = false): Promise<void> {
     const lead = this.busy === 0;
     this.busy++;
     const ignoreEngine = this.engine;
@@ -706,7 +765,9 @@ export class Session implements vscode.Disposable {
       );
     }
     try {
-      this.report(await job(), active);
+      const res = await job();
+      this.report(res, active);
+      if (trackFresh) this.noteFreshApplied(res);
       this.lastSync = new Date();
     } catch (err) {
       this.shared.log.error(`Sync failed: ${(err as Error).message}`);
@@ -746,6 +807,30 @@ export class Session implements vscode.Disposable {
       this.setState('conflicts', `${n} file(s) need your decision (${label})`);
     } else if (this.lastSyncHadErrors) this.setState('error', this.detail || 'Sync failed for one or more files');
     else this.setState('idle', '');
+  }
+
+  /** Drop one target from a fresh start that never got saved onto the pairing. */
+  private forgetFresh(target: string): void {
+    this.freshByTarget?.delete(target);
+    if (this.freshByTarget?.size === 0) this.freshByTarget = undefined;
+    if (!this.binding.freshStart?.[target]) return;
+    const next = { ...this.binding.freshStart };
+    delete next[target];
+    if (Object.keys(next).length === 0) delete this.binding.freshStart;
+    else this.binding.freshStart = next;
+  }
+
+  /** Drop a one-shot fresh start after it applies. A declined delete keeps it so the next sync can ask again. */
+  private noteFreshApplied(res: SyncResult): void {
+    if (!this.freshByTarget?.size || res.deletesDeclined) return;
+    if (this.syncStrategy === 'parallel') this.freshByTarget.clear();
+    else {
+      const peer = this.peers[this.activePeerIndex];
+      if (peer) this.freshByTarget.delete(peer.ref.target);
+    }
+    if (this.freshByTarget.size === 0) delete this.binding.freshStart;
+    else this.binding.freshStart = Object.fromEntries(this.freshByTarget);
+    void this.shared.bindings.set(this.localRoot, this.binding);
   }
 
   /**

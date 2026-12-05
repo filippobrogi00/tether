@@ -1,7 +1,7 @@
 // Unit tests for the pure three-way planner. Run: npm test
 const test = require('node:test');
 const assert = require('node:assert');
-const { plan, IgnoreRules, KnownHosts, parseTarget, bootstrapDirection, BOOTSTRAP_MIN_FILES } = require('../out-test/core.js');
+const { plan, IgnoreRules, KnownHosts, parseTarget, bootstrapDirection, BOOTSTRAP_MIN_FILES, pendingDeleteMessage } = require('../out-test/core.js');
 
 const st = (size, mtime) => ({ size, mtime });
 const m = (obj) => new Map(Object.entries(obj));
@@ -124,4 +124,49 @@ test('archive bootstrap: chosen for large one-sided cold syncs only', () => {
   assert.strictEqual(bootstrapDirection(manyUploads.slice(0, 5)), undefined);
   assert.strictEqual(bootstrapDirection([...manyUploads, { kind: 'download', path: 'x' }]), undefined);
   assert.strictEqual(bootstrapDirection([...manyUploads, { kind: 'conflict', path: 'c', reason: 'both-new' }]), undefined);
+});
+
+test('fresh start keep-local replaces the server and deletes files that exist only there', () => {
+  const actions = plan({
+    local: m({ a: st(1, 10), same: st(5, 10), diff: st(5, 10) }),
+    remote: m({ b: st(2, 20), same: st(5, 99), diff: st(7, 99) }),
+    base: new Map(),
+    mirror: 'local',
+  });
+  assert.deepStrictEqual(kinds(actions), { a: 'upload', b: 'deleteRemote', same: 'verify', diff: 'upload' });
+});
+
+test('fresh start keep-remote replaces this computer and deletes files that exist only here', () => {
+  const actions = plan({
+    local: m({ a: st(1, 10), same: st(5, 10), diff: st(5, 10) }),
+    remote: m({ b: st(2, 20), same: st(5, 99), diff: st(7, 99) }),
+    base: new Map(),
+    mirror: 'remote',
+  });
+  assert.deepStrictEqual(kinds(actions), { a: 'deleteLocal', b: 'download', same: 'verify', diff: 'download' });
+});
+
+test('a fresh-start choice is ignored once an agreement exists', () => {
+  const actions = plan({
+    local: m({ a: st(2, 11) }),
+    remote: m({ a: st(1, 500) }),
+    base: m({ a: { l: st(1, 10), r: st(1, 500) } }),
+    mirror: 'local',
+  });
+  assert.deepStrictEqual(kinds(actions), { a: 'upload' });
+});
+
+test('delete warning names which side is deleting where', () => {
+  assert.strictEqual(
+    pendingDeleteMessage('box', { deleteRemote: 2, deleteLocal: 0 }),
+    'Local is about to delete 2 files in remote (box).',
+  );
+  assert.strictEqual(
+    pendingDeleteMessage('box', { deleteRemote: 0, deleteLocal: 1 }),
+    'Remote (box) is about to delete 1 file in local.',
+  );
+  assert.strictEqual(
+    pendingDeleteMessage('box', { deleteRemote: 2, deleteLocal: 3 }),
+    'Local is about to delete 2 files in remote (box).\nRemote (box) is about to delete 3 files in local.',
+  );
 });

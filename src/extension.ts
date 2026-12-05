@@ -8,6 +8,8 @@ import {
   bindingFromRemotes,
   bindingLabel,
   Bindings,
+  FreshStart,
+  HostSyncProfile,
   RemoteRef,
 } from './bindings';
 import { Connection, UserCancelled } from './core/connection';
@@ -24,7 +26,7 @@ import {
   TETHER_SCHEME,
   toggleRemoteView,
 } from './remoteFs';
-import { isLocalWorkspaceFolder, RemotePeer, Session, Shared, SyncStrategy } from './session';
+import { isLocalWorkspaceFolder, RemotePeer, Session, Shared, SyncStrategy, agreementManifestPath } from './session';
 import { confirmRemoteTerminals, RemoteTerminalHandle } from './terminal';
 import {
   downloadCommand,
@@ -41,6 +43,8 @@ import {
   pickLocalDir,
   pickRemoteDir,
   pickRootSyncSelection,
+  pickSyncStart,
+  pickKeepSide,
   pickTarget,
 } from './wizard';
 
@@ -160,7 +164,8 @@ function autoStart(folder: vscode.WorkspaceFolder): void {
   const auto = vscode.workspace.getConfiguration('tether', folder.uri).get('autoConnect', true);
   const resume = binding.resumeOnOpen !== false;
   const shouldConnect = auto && resume;
-  const session = startSession(folder, binding, shouldConnect ? 'connect' : 'idle');
+  const fresh = !!binding.freshStart && Object.keys(binding.freshStart).length > 0;
+  const session = startSession(folder, binding, shouldConnect ? 'connect' : 'idle', undefined, fresh ? 'ordered' : 'parallel');
   if (!shouldConnect) {
     session.detail = resume ? 'Auto-connect is off' : 'Disconnected';
     updateStatus();
@@ -173,12 +178,13 @@ function startSession(
   mode: 'connect' | 'idle',
   conn?: Connection | Connection[],
   strategy: SyncStrategy = 'parallel',
+  fresh?: Record<string, FreshStart>,
 ): Session {
   void dropSession(folder.uri.fsPath, false);
   const session = new Session(folder, binding, shared);
   sessions.set(folder.uri.fsPath, session);
   session.onDidChange(updateStatus);
-  if (mode === 'connect') void session.start(true, conn, strategy);
+  if (mode === 'connect') void session.start(true, conn, strategy, fresh);
   updateStatus();
   return session;
 }
@@ -252,6 +258,97 @@ function withRootSelection(binding: Binding, selection: RootSyncSelection): Bind
   return next;
 }
 
+function keepSideToFresh(side: 'local' | 'remote' | 'merge'): FreshStart {
+  if (side === 'local') return 'keepLocal';
+  if (side === 'remote') return 'keepRemote';
+  return 'merge';
+}
+
+function pairHasAgreement(localRoot: string, target: string, remoteDir: string): boolean {
+  const storage = shared.context.globalStorageUri.fsPath;
+  return (
+    fs.existsSync(agreementManifestPath(storage, localRoot, target, remoteDir, true)) ||
+    fs.existsSync(agreementManifestPath(storage, localRoot, target, remoteDir, false))
+  );
+}
+
+type ChosenPath = { choice: 'resume' | 'fresh'; remoteDir: string; profile?: HostSyncProfile };
+
+/** Ask whether to reuse this server's last sync settings, then resolve the remote folder. */
+async function chooseSyncPath(
+  target: string,
+  conn: Connection,
+  suggestedName: string,
+  localFolder?: string,
+): Promise<ChosenPath | undefined> {
+  const profile = bindings.profileFor(target, localFolder);
+  const choice = await pickSyncStart(target, profile?.remoteDir);
+  if (!choice) return undefined;
+  if (choice === 'resume' && profile) {
+    let remoteDir = profile.remoteDir;
+    const st = await conn.stat(conn.resolvePath(remoteDir)).catch(() => undefined);
+    if (!st?.isDir) {
+      void vscode.window.showWarningMessage(
+        `The last folder on ${target} (${profile.remoteDir}) is gone. Choose a folder.`,
+      );
+      const picked = await pickRemoteDir(conn, suggestedName, `Tether: choose the folder on ${conn.label}`);
+      if (!picked) return undefined;
+      remoteDir = picked;
+    }
+    return { choice: 'resume', remoteDir, profile };
+  }
+  const remoteDir = await pickRemoteDir(conn, suggestedName, `Tether: choose the folder on ${conn.label}`);
+  if (!remoteDir) return undefined;
+  return { choice: 'fresh', remoteDir, profile };
+}
+
+/**
+ * Apply the last root filter, or ask what to sync and which side wins.
+ * `selection` already chosen for this folder is kept (one filter is shared by every server).
+ */
+async function finishSyncChoice(
+  chosen: ChosenPath,
+  target: string,
+  localRoot: string,
+  conn: Connection,
+  opts: { selection?: RootSyncSelection; pickSelection: boolean; skipMergeConfirm?: boolean },
+): Promise<{ fresh?: FreshStart; selection: RootSyncSelection } | undefined> {
+  if (chosen.choice === 'resume') {
+    const selection = opts.selection ?? {
+      exclude: [...(chosen.profile?.rootExclude ?? [])],
+      include: [...(chosen.profile?.rootInclude ?? [])],
+    };
+    const remoteHasFiles = (await conn.readdir(chosen.remoteDir).catch(() => [])).length > 0;
+    if (
+      !opts.skipMergeConfirm &&
+      !pairHasAgreement(localRoot, target, chosen.remoteDir) &&
+      remoteHasFiles &&
+      !isEmptyDir(localRoot) &&
+      !(await confirmMerge(localRoot, `${target}:${chosen.remoteDir}`))
+    ) {
+      return undefined;
+    }
+    return { selection };
+  }
+
+  let selection = opts.selection;
+  if (!selection && opts.pickSelection) {
+    const previous = chosen.profile
+      ? { exclude: chosen.profile.rootExclude, include: chosen.profile.rootInclude }
+      : undefined;
+    selection = await pickRootSyncSelection(localRoot, previous, { title: 'Tether: choose what to sync' });
+    if (!selection) return undefined;
+  }
+  const remoteHasFiles = (await conn.readdir(chosen.remoteDir).catch(() => [])).length > 0;
+  let fresh: FreshStart | undefined;
+  if (remoteHasFiles || !isEmptyDir(localRoot)) {
+    const side = await pickKeepSide(`${target}:${chosen.remoteDir}`);
+    if (!side) return undefined;
+    fresh = keepSideToFresh(side);
+  }
+  return { fresh, selection: selection ?? { exclude: [], include: [] } };
+}
+
 function pairedSummary(binding: Binding): string {
   return allRemotes(binding)
     .map((r) => `${r.target}:${r.remoteDir}`)
@@ -272,7 +369,7 @@ async function pickLocalWorkspaceFolder(): Promise<vscode.WorkspaceFolder | unde
 
 /**
  * Pair the folder that is already open with one or more server folders.
- * When a saved pairing exists, reconnects immediately with the same settings.
+ * A saved pairing asks whether to continue with those settings or start fresh.
  */
 async function connectFolder(): Promise<void> {
   const folder = await pickLocalWorkspaceFolder();
@@ -280,14 +377,34 @@ async function connectFolder(): Promise<void> {
 
   const existing = bindings.get(folder.uri.fsPath);
   if (existing) {
-    return void startSession(folder, existing, 'connect', undefined, 'parallel');
+    const choice = await pickSyncStart(bindingLabel(existing), pairedSummary(existing));
+    if (!choice) return;
+    if (choice === 'resume') {
+      if (existing.freshStart) {
+        delete existing.freshStart;
+        await bindings.set(folder.uri.fsPath, existing);
+      }
+      return void startSession(folder, existing, 'connect', undefined, 'parallel');
+    }
+    const selection = await pickRootSyncSelection(
+      folder.uri.fsPath,
+      { exclude: existing.rootExclude, include: existing.rootInclude },
+      { title: 'Tether: choose what to sync' },
+    );
+    if (!selection) return;
+    const fresh: Record<string, FreshStart> = {};
+    for (const remote of allRemotes(existing)) {
+      const side = await pickKeepSide(`${remote.target}:${remote.remoteDir}`);
+      if (!side) return;
+      fresh[remote.target] = keepSideToFresh(side);
+    }
+    const binding = withRootSelection(existing, selection);
+    binding.freshStart = fresh;
+    await bindings.set(folder.uri.fsPath, binding);
+    return void startSession(folder, binding, 'connect', undefined, 'ordered', fresh);
   }
 
-  const selection = await pickRootSyncSelection(folder.uri.fsPath, undefined, {
-    title: 'Tether: choose what to sync',
-  });
-  if (!selection) return;
-  await runPairWizard(folder, selection);
+  await runPairWizard(folder);
 }
 
 /**
@@ -303,24 +420,19 @@ async function pairWithDifferent(): Promise<void> {
     return;
   }
 
-  const selection = await pickRootSyncSelection(
-    folder.uri.fsPath,
-    { exclude: existing.rootExclude, include: existing.rootInclude },
-    { title: 'Tether: choose what to sync' },
-  );
-  if (!selection) return;
-
   await dropSession(folder.uri.fsPath, true);
-  await runPairWizard(folder, selection);
+  await runPairWizard(folder);
 }
 
-/** Wizard: connect mode → host(s) → remote folder(s) → ordered first sync. */
-async function runPairWizard(folder: vscode.WorkspaceFolder, selection: RootSyncSelection): Promise<void> {
+/** Wizard: connect mode → host(s) → last settings or a fresh side → ordered first sync. */
+async function runPairWizard(folder: vscode.WorkspaceFolder): Promise<void> {
   const mode = await pickConnectMode();
   if (!mode) return;
 
   const remotes: RemoteRef[] = [];
   const conns: Connection[] = [];
+  const fresh: Record<string, FreshStart> = {};
+  let selection: RootSyncSelection | undefined;
   const closeAll = () => {
     for (const c of conns) c.close();
   };
@@ -340,29 +452,25 @@ async function runPairWizard(folder: vscode.WorkspaceFolder, selection: RootSync
       closeAll();
       return;
     }
-    const remoteDir = await pickRemoteDir(
-      conn,
-      path.basename(folder.uri.fsPath),
-      `Tether: choose the folder on ${conn.label}`,
-    );
-    if (!remoteDir) {
+    const chosen = await chooseSyncPath(target, conn, path.basename(folder.uri.fsPath), folder.uri.fsPath);
+    if (!chosen) {
       conn.close();
       closeAll();
       return;
     }
-
-    const remoteHasFiles = (await conn.readdir(remoteDir).catch(() => [])).length > 0;
-    if (
-      remoteHasFiles &&
-      !isEmptyDir(folder.uri.fsPath) &&
-      !(await confirmMerge(folder.uri.fsPath, `${target}:${remoteDir}`))
-    ) {
+    const finished = await finishSyncChoice(chosen, target, folder.uri.fsPath, conn, {
+      selection,
+      pickSelection: !selection,
+    });
+    if (!finished) {
       conn.close();
       closeAll();
       return;
     }
+    selection = finished.selection;
+    if (finished.fresh) fresh[target] = finished.fresh;
 
-    remotes.push({ target, remoteDir });
+    remotes.push({ target, remoteDir: chosen.remoteDir });
     conns.push(conn);
 
     if (mode === 'single') break;
@@ -374,9 +482,10 @@ async function runPairWizard(folder: vscode.WorkspaceFolder, selection: RootSync
     if (next === 'done') break;
   }
 
-  const binding = withRootSelection(bindingFromRemotes(remotes), selection);
+  const binding = withRootSelection(bindingFromRemotes(remotes), selection ?? { exclude: [], include: [] });
+  if (Object.keys(fresh).length) binding.freshStart = fresh;
   await bindings.set(folder.uri.fsPath, binding);
-  startSession(folder, binding, 'connect', conns, 'ordered');
+  startSession(folder, binding, 'connect', conns, 'ordered', Object.keys(fresh).length ? fresh : undefined);
 }
 
 /**
@@ -419,24 +528,16 @@ async function addRemoteServer(session?: Session): Promise<void> {
 
     const conn = await connectWithProgress(target, shared);
     if (!conn) return;
-    const remoteDir = await pickRemoteDir(
-      conn,
-      path.basename(s.localRoot),
-      `Tether: choose the folder on ${conn.label}`,
-    );
-    if (!remoteDir) return conn.close();
-
-    const remoteHasFiles = (await conn.readdir(remoteDir).catch(() => [])).length > 0;
-    if (
-      remoteHasFiles &&
-      !isEmptyDir(s.localRoot) &&
-      !(await confirmMerge(s.localRoot, `${target}:${remoteDir}`))
-    ) {
-      return conn.close();
-    }
+    const chosen = await chooseSyncPath(target, conn, path.basename(s.localRoot), s.localRoot);
+    if (!chosen) return conn.close();
+    const finished = await finishSyncChoice(chosen, target, s.localRoot, conn, {
+      selection: { exclude: [...(s.binding.rootExclude ?? [])], include: [...(s.binding.rootInclude ?? [])] },
+      pickSelection: false,
+    });
+    if (!finished) return conn.close();
 
     try {
-      await s.attachRemote({ target, remoteDir }, conn);
+      await s.attachRemote({ target, remoteDir: chosen.remoteDir }, conn, finished.fresh);
     } catch (err) {
       if (err instanceof UserCancelled) return;
       throw err;
@@ -652,25 +753,47 @@ async function openRemote(): Promise<void> {
   if (!target) return;
   const conn = await connectWithProgress(target, shared);
   if (!conn) return;
-  const remoteDir = await pickRemoteDir(conn, 'project');
-  if (!remoteDir) return conn.close();
-  const localDir = await pickLocalDir(target, remoteDir);
+  const chosen = await chooseSyncPath(target, conn, 'project');
+  if (!chosen) return conn.close();
+  const localDir = await pickLocalDir(target, chosen.remoteDir);
   if (!localDir) return conn.close();
+  fs.mkdirSync(localDir, { recursive: true });
 
   const known = bindings.get(localDir);
-  const samePair = known?.target === target && known.remoteDir === remoteDir;
-  if (!samePair && !isEmptyDir(localDir) && !(await confirmMerge(localDir, `${target}:${remoteDir}`))) {
-    return conn.close();
-  }
+  const samePair = known?.target === target && known.remoteDir === chosen.remoteDir && !known.extraRemotes?.length;
+  const finished = await finishSyncChoice(chosen, target, localDir, conn, {
+    selection:
+      chosen.choice === 'resume' && samePair
+        ? { exclude: [...(known?.rootExclude ?? [])], include: [...(known?.rootInclude ?? [])] }
+        : undefined,
+    pickSelection: chosen.choice === 'fresh',
+    skipMergeConfirm: chosen.choice === 'resume' && !!samePair,
+  });
+  if (!finished) return conn.close();
 
-  fs.mkdirSync(localDir, { recursive: true });
-  const binding = { target, remoteDir };
+  const binding = withRootSelection(
+    samePair && chosen.choice === 'resume' && known ? { ...known } : { target, remoteDir: chosen.remoteDir },
+    finished.selection,
+  );
+  binding.target = target;
+  binding.remoteDir = chosen.remoteDir;
+  if (finished.fresh) binding.freshStart = { [target]: finished.fresh };
+  else delete binding.freshStart;
   await bindings.set(localDir, binding);
 
   const alreadyOpen = vscode.workspace.workspaceFolders?.find(
     (f) => isLocalWorkspaceFolder(f) && path.relative(f.uri.fsPath, localDir) === '',
   );
-  if (alreadyOpen) return void startSession(alreadyOpen, binding, 'connect', conn);
+  if (alreadyOpen) {
+    return void startSession(
+      alreadyOpen,
+      binding,
+      'connect',
+      conn,
+      finished.fresh ? 'ordered' : 'parallel',
+      finished.fresh ? { [target]: finished.fresh } : undefined,
+    );
+  }
 
   conn.close();
   await shared.prompter.stashForReload();

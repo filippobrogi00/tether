@@ -43,6 +43,21 @@ export interface Binding {
    * That folder is synced in full (except `.git` and transfer temp files).
    */
   rootInclude?: string[];
+  /**
+   * One-shot choice for the next connect, keyed by SSH target.
+   * Set when the user starts fresh, including across a window reload. Cleared after that sync applies.
+   */
+  freshStart?: Record<string, FreshStart>;
+}
+
+/** How to treat files when the previous agreement is discarded. */
+export type FreshStart = 'keepLocal' | 'keepRemote' | 'merge';
+
+/** Last sync choices remembered for an SSH target (folder + which top-level names). */
+export interface HostSyncProfile {
+  remoteDir: string;
+  rootExclude?: string[];
+  rootInclude?: string[];
 }
 
 /** Every remote for this binding, primary first. Single-remote bindings yield one entry. */
@@ -72,6 +87,7 @@ export function bindingLabel(binding: Binding): string {
 
 const BINDINGS = 'tether.bindings';
 const RECENT = 'tether.recentTargets';
+const HOST_SYNC = 'tether.hostSync';
 
 /**
  * Bindings live in VS Code's own storage, not in a config file inside the
@@ -98,6 +114,37 @@ export class Bindings {
     const targets = allRemotes(binding).map((r) => r.target);
     const recent = [...targets, ...this.recentTargets().filter((t) => !targets.includes(t))].slice(0, 8);
     await this.state.update(RECENT, recent);
+    await this.rememberHostSync(binding);
+  }
+
+  /**
+   * Last sync settings saved for this server.
+   * Falls back to a pairing that already uses the server, preferring `localFolder` when given.
+   */
+  profileFor(target: string, localFolder?: string): HostSyncProfile | undefined {
+    const saved = this.state.get<Record<string, HostSyncProfile>>(HOST_SYNC, {})[target];
+    if (saved?.remoteDir) return saved;
+    if (localFolder) {
+      const own = profileFromBinding(this.get(localFolder), target);
+      if (own) return own;
+    }
+    for (const binding of Object.values(this.all())) {
+      const found = profileFromBinding(binding, target);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  private async rememberHostSync(binding: Binding): Promise<void> {
+    const prev = this.state.get<Record<string, HostSyncProfile>>(HOST_SYNC, {});
+    const next = { ...prev };
+    for (const remote of allRemotes(binding)) {
+      const profile: HostSyncProfile = { remoteDir: remote.remoteDir };
+      if (binding.rootExclude?.length) profile.rootExclude = [...binding.rootExclude];
+      if (binding.rootInclude?.length) profile.rootInclude = [...binding.rootInclude];
+      next[remote.target] = profile;
+    }
+    await this.state.update(HOST_SYNC, next);
   }
 
   async delete(folder: string): Promise<void> {
@@ -109,4 +156,14 @@ export class Bindings {
   recentTargets(): string[] {
     return this.state.get<string[]>(RECENT, []);
   }
+}
+
+function profileFromBinding(binding: Binding | undefined, target: string): HostSyncProfile | undefined {
+  if (!binding) return undefined;
+  const remote = allRemotes(binding).find((r) => r.target === target);
+  if (!remote) return undefined;
+  const profile: HostSyncProfile = { remoteDir: remote.remoteDir };
+  if (binding.rootExclude?.length) profile.rootExclude = [...binding.rootExclude];
+  if (binding.rootInclude?.length) profile.rootInclude = [...binding.rootInclude];
+  return profile;
 }

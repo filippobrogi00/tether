@@ -75,6 +75,66 @@ export async function pickAddAnotherRemote(currentCount: number): Promise<'add' 
   return picked?.id;
 }
 
+export type SyncStartChoice = 'resume' | 'fresh';
+
+/**
+ * Reuse the last sync settings for this server, or discard them and pick a winning side.
+ * `lastUsed` is the remote folder (or a short pairing summary). Omit it when this server has never been synced.
+ */
+export async function pickSyncStart(target: string, lastUsed?: string): Promise<SyncStartChoice | undefined> {
+  const picked = await vscode.window.showQuickPick(
+    [
+      {
+        label: '$(history) Use last sync settings',
+        description: lastUsed ?? 'this server has no saved sync settings',
+        id: 'resume' as const,
+      },
+      {
+        label: '$(refresh) Start fresh',
+        description: 'choose which side’s files to keep',
+        id: 'fresh' as const,
+      },
+    ],
+    {
+      title: `Tether: sync with ${target}`,
+      placeHolder: lastUsed ? 'This server was used before' : 'This server has not been used yet',
+      ignoreFocusOut: true,
+    },
+  );
+  return picked?.id;
+}
+
+export type KeepSide = 'local' | 'remote' | 'merge';
+
+/** Which copy wins after the user discards the previous agreement. */
+export async function pickKeepSide(remoteLabel: string): Promise<KeepSide | undefined> {
+  const picked = await vscode.window.showQuickPick(
+    [
+      {
+        label: '$(desktop-download) Keep files on this computer',
+        description: 'deletes files that exist only on the server',
+        id: 'local' as const,
+      },
+      {
+        label: '$(cloud) Keep files on the server',
+        description: 'deletes files that exist only on this computer',
+        id: 'remote' as const,
+      },
+      {
+        label: '$(git-merge) Merge both sides',
+        description: 'copy unique files, ask when a file differs',
+        id: 'merge' as const,
+      },
+    ],
+    {
+      title: 'Tether: which files should be kept?',
+      placeHolder: remoteLabel,
+      ignoreFocusOut: true,
+    },
+  );
+  return picked?.id;
+}
+
 /** Step 1: which server? Lists hosts from ~/.ssh/config and recent ones; typing a new one is one step. */
 export async function pickTarget(bindings: Bindings, options?: PickTargetOptions): Promise<string | undefined> {
   const preferred = options?.preferred?.trim() || undefined;

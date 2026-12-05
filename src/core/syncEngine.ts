@@ -8,7 +8,7 @@ import { getCompressed, putCompressed, rsyncPath } from './compress';
 import { Connection, dirname, joinPosix } from './connection';
 import { IgnoreRules } from './ignore';
 import { loadManifest, saveManifest } from './manifest';
-import { plan } from './planner';
+import { MirrorWinner, PendingDeletes, plan } from './planner';
 import { mapLimit, scanLocal, scanRemote, shellQuote, statLocal } from './scan';
 import {
   Action,
@@ -42,7 +42,12 @@ export interface EngineOptions {
   sshTarget?: string;
   /** Override local deletion (the extension sends files to the OS trash). */
   removeLocal?: (abs: string) => Promise<void>;
-  confirmDeletes?: (count: number, sample: string[]) => Promise<boolean>;
+  confirmDeletes?: (pending: PendingDeletes) => Promise<boolean>;
+  /**
+   * First reconcile with an empty manifest: this side replaces the other.
+   * Cleared after that reconcile applies. Absent means the usual merge.
+   */
+  initialMirror?: MirrorWinner;
   onProgress?: (done: number, total: number) => void;
   /** Long steps (packing an archive) replace the status text with this. */
   onDetail?: (detail: string) => void;
@@ -62,6 +67,8 @@ export class SyncEngine {
   /** Files that need a human decision (only filled when conflictPolicy is "ask"). */
   readonly conflicts = new Map<string, Conflict>();
   private base: Manifest = new Map();
+  /** Survives a declined fresh-start delete so the next reconcile can ask again. */
+  private pendingMirror?: MirrorWinner;
   private ig: IgnoreRules;
   /** Signature of the git origin/branch last applied on the server. */
   private gitBootstrapped?: string;
@@ -73,6 +80,7 @@ export class SyncEngine {
     private readonly o: EngineOptions,
   ) {
     this.ig = o.loadIgnore();
+    this.pendingMirror = o.initialMirror;
   }
 
   private get key(): string {
@@ -113,17 +121,21 @@ export class SyncEngine {
         scanRemote(this.conn, this.o.remoteRoot, this.ig, this.o.maxFileSize, this.o.log),
       ]);
       const skipped = new Set([...l.skipped, ...r.skipped]);
+      const mirror = this.base.size === 0 ? this.pendingMirror : undefined;
+      if (!mirror) this.pendingMirror = undefined;
       const actions = plan({
         local: l.files,
         remote: r.files,
         base: this.base,
         skipped,
         isIgnored: (p) => this.ig.ignoresPath(p),
+        mirror,
       });
       this.conflicts.clear();
       // One side suddenly holding no files at all is suspicious: always ask, whatever the threshold.
       const emptied = this.base.size > 0 && (l.files.size === 0 || r.files.size === 0);
-      const result = await this.execute(actions, l.files, r.files, [...skipped], emptied);
+      const result = await this.execute(actions, l.files, r.files, [...skipped], emptied, mirror);
+      if (mirror && !result.deletesDeclined) this.pendingMirror = undefined;
       await this.ensureRemoteGit();
       return result;
     });
@@ -259,9 +271,16 @@ export class SyncEngine {
     remote: FileMap,
     skippedLarge: string[],
     alwaysConfirmDeletes = false,
+    mirror?: MirrorWinner,
   ): Promise<SyncResult> {
     const result = emptyResult();
     result.skippedLarge = skippedLarge;
+    // A fresh start already told the user one side wins. Declining here must not
+    // copy the winner and then adopt the loser's extras on the next sync.
+    if (mirror && (await this.declinedDeletes(planned, alwaysConfirmDeletes))) {
+      result.deletesDeclined = true;
+      return result;
+    }
     let actions = planned.filter((a) => a.kind !== 'verify');
 
     // 1. Files present on both sides with no history: identical content means "already in sync".
@@ -269,8 +288,13 @@ export class SyncEngine {
     if (toVerify.length) {
       const identical = await this.identicalContent(toVerify);
       for (const p of toVerify) {
-        if (identical === undefined || identical.has(p)) {
+        // No hash tool: a fresh start still copies the chosen side. A normal first sync keeps trusting equal sizes.
+        if (identical?.has(p) || (identical === undefined && !mirror)) {
           this.base.set(p, { l: local.get(p)!, r: remote.get(p)! });
+        } else if (mirror === 'local') {
+          actions.push({ kind: 'upload', path: p });
+        } else if (mirror === 'remote') {
+          actions.push({ kind: 'download', path: p });
         } else {
           actions.push({ kind: 'conflict', path: p, reason: 'both-new' });
         }
@@ -278,18 +302,20 @@ export class SyncEngine {
     }
 
     // Cold first sync: one compressed archive instead of hundreds of SFTP round-trips.
+    // A fresh start uses the post-verify list so a same-size mismatch is copied, not left behind.
+    const bootstrapActions = mirror ? actions : planned;
     if (this.base.size === 0) {
       const bootstrapped = await tryArchiveBootstrap(this.conn, {
         localRoot: this.o.localRoot,
         remoteRoot: this.o.remoteRoot,
-        actions: planned,
+        actions: bootstrapActions,
         log: this.o.log,
         onDetail: this.o.onDetail,
       });
       if (bootstrapped) {
         // The side we copied from did not change. Rescan only the destination
         // so its mtimes (tar restores them at 1-second resolution) land in the manifest.
-        const direction = bootstrapDirection(planned);
+        const direction = bootstrapDirection(bootstrapActions);
         const l2 =
           direction === 'upload' ? local : (await scanLocal(this.o.localRoot, this.ig, this.o.maxFileSize)).files;
         const r2 =
@@ -300,8 +326,8 @@ export class SyncEngine {
           const rst = r2.get(p);
           if (rst) this.base.set(p, { l: lst, r: rst });
         }
-        const uploads = planned.filter((a) => a.kind === 'upload').length;
-        const downloads = planned.filter((a) => a.kind === 'download').length;
+        const uploads = bootstrapActions.filter((a) => a.kind === 'upload').length;
+        const downloads = bootstrapActions.filter((a) => a.kind === 'download').length;
         if (uploads) result.uploaded = uploads;
         if (downloads) result.downloaded = downloads;
         await this.save();
@@ -347,14 +373,10 @@ export class SyncEngine {
     actions = actions.filter((a) => a.kind !== 'conflict');
 
     // 3. Guard against mass deletion (wrong folder picked, unmounted disk, ...).
-    const deletes = actions.filter((a) => a.kind === 'deleteLocal' || a.kind === 'deleteRemote');
-    const limit = alwaysConfirmDeletes ? 0 : this.o.confirmDeletesOver;
-    if (deletes.length > limit && this.o.confirmDeletes) {
-      const ok = await this.o.confirmDeletes(deletes.length, deletes.slice(0, 8).map((d) => d.path));
-      if (!ok) {
-        actions = actions.filter((a) => a.kind !== 'deleteLocal' && a.kind !== 'deleteRemote');
-        result.deletesDeclined = true;
-      }
+    // A fresh start already asked above, before anything was copied.
+    if (!mirror && (await this.declinedDeletes(actions, alwaysConfirmDeletes))) {
+      actions = actions.filter((a) => a.kind !== 'deleteLocal' && a.kind !== 'deleteRemote');
+      result.deletesDeclined = true;
     }
 
     // 4. Transfers.
@@ -476,6 +498,22 @@ export class SyncEngine {
     const after = await statLocal(abs);
     if (!after) throw new Error('Download finished but the local file is missing');
     this.base.set(rel, { l: after, r: { size: before.size, mtime: before.mtime, mode: before.mode } });
+  }
+
+  /** True when the user declined this batch. Under the threshold, or with no callback, returns false. */
+  private async declinedDeletes(actions: Action[], always: boolean): Promise<boolean> {
+    const deleteLocal = actions.filter((a) => a.kind === 'deleteLocal').map((a) => a.path);
+    const deleteRemote = actions.filter((a) => a.kind === 'deleteRemote').map((a) => a.path);
+    const count = deleteLocal.length + deleteRemote.length;
+    const limit = always ? 0 : this.o.confirmDeletesOver;
+    if (count <= limit || !this.o.confirmDeletes) return false;
+    const ok = await this.o.confirmDeletes({
+      deleteLocal: deleteLocal.length,
+      deleteRemote: deleteRemote.length,
+      sampleLocal: deleteLocal.slice(0, 8),
+      sampleRemote: deleteRemote.slice(0, 8),
+    });
+    return !ok;
   }
 
   /** Returns false when the deletion was skipped because the file changed in the meantime. */

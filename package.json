@@ -148,7 +148,7 @@
           {
             "id": "connect",
             "title": "Connect to your server",
-            "description": "The first time, choose what to sync, then pick a server and a folder. Later, Connect Folder reconnects to the saved pairing. Tether keeps both sides in sync.\n[Connect Folder\u2026](command:tether.connectFolder)",
+            "description": "For each server, reuse the last sync settings or start fresh and choose which side's files to keep. Tether then keeps both sides in sync.\n[Connect Folder\u2026](command:tether.connectFolder)",
             "media": {
               "markdown": "media/walkthrough-connect.md"
             },
