@@ -401,7 +401,7 @@
             "!.vscode/"
           ],
           "scope": "resource",
-          "markdownDescription": "Files and folders that are never synced, in `.gitignore` syntax. The default skips hidden files and directories (`.*`) except `.vscode/`, plus dependency folders, virtual environments, and build and cache directories (`build/`, `target/`, `dist/`, `out/`, and the language-specific caches in the list below). You can also put patterns in a `.tetherignore` or `.connectignore` file in the project root. **Connect Folder\u2026** lists the top-level files and folders first, with hidden items, build output, caches, and `.git` unchecked, and `.vscode` checked, so you can change that for this project before connecting. `.git/` is always skipped; Tether initializes a repository on the server from your local origin instead."
+          "markdownDescription": "Files and folders that are never synced, in `.gitignore` syntax. The default skips hidden files and directories (`.*`) except `.vscode/`, plus dependency folders, virtual environments, and build and cache directories (`build/`, `target/`, `dist/`, `out/`, and the language-specific caches in the list below). You can also put patterns in a `.tetherignore` or `.connectignore` file in the project root. **Connect Folder\u2026** lists the top-level files and folders first, with hidden items, build output, caches, and `.git` unchecked, and `.vscode` checked, so you can change that for this project before connecting. `.git/` is always skipped; Tether initializes a repository on the server from your local origin and follows the local branch. It does not copy commits or replay merges."
         },
         "tether.respectGitignore": {
           "type": "boolean",

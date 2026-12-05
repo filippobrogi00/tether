@@ -86,7 +86,7 @@ Sync only with servers you trust and keep Workspace Trust on. Host keys are veri
 
 ## Known Limitations
 
-Extensions see **local** files, not the server’s toolchain. Symlinks and empty folders are not synced. Very large, frequently changing files are a poor fit (100 MB skip by default). `ProxyCommand` is not supported yet (`ProxyJump` is).
+Extensions see **local** files, not the server’s toolchain. Symlinks and empty folders are not synced. Very large, frequently changing files are a poor fit (100 MB skip by default). `ProxyCommand` is not supported yet (`ProxyJump` is). `.git/` is not copied. The server repo follows the local branch name; commits and merges stay on this computer, and the server worktree is whatever sync last wrote.
 
 ## Troubleshooting
 

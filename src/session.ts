@@ -93,6 +93,8 @@ export class Session implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private readonly forwards: net.Server[] = [];
   private readonly pending = new Set<string>();
+  /** Local `HEAD` changed (branch switch). `.git/` is not synced, so this is tracked separately. */
+  private gitHeadDirty = false;
   private busy = 0;
   private flushTimer?: NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
@@ -842,6 +844,16 @@ export class Session implements vscode.Disposable {
     const rel = path.relative(this.localRoot, uri.fsPath);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
     const posix = rel.split(path.sep).join('/');
+    // Branch switches rewrite HEAD and often no synced file. Follow the branch
+    // on the server without queueing `.git/` for transfer.
+    if (posix === '.git/HEAD') {
+      this.gitHeadDirty = true;
+      if (this.usable() && this.state !== 'offline' && this.state !== 'connecting' && this.state !== 'paused') {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = setTimeout(() => void this.flush(), DEBOUNCE_MS);
+      }
+      return;
+    }
     if (this.engine?.ignores(posix)) return;
     this.pending.add(posix);
     this.fileStatus.set(posix, 'pending');
@@ -863,28 +875,35 @@ export class Session implements vscode.Disposable {
       else paths.push(p);
     }
     this.pending.clear();
-    if (!paths.length) {
+    const alignGit = this.gitHeadDirty;
+    this.gitHeadDirty = false;
+    if (!paths.length && !alignGit) {
       if (this.busy === 0 && (this.state === 'syncing' || this.state === 'error')) this.settle();
       return;
     }
     const peers = this.livePeers();
     await this.run(
       async () => {
-        const results = await Promise.all(
-          peers.map(async (peer) => {
-            try {
-              return await peer.engine!.pushPaths(paths);
-            } catch (err) {
-              const r = emptyResult();
-              r.errors.push({ path: peer.ref.target, message: (err as Error).message });
-              return r;
-            }
-          }),
-        );
+        const results = paths.length
+          ? await Promise.all(
+              peers.map(async (peer) => {
+                try {
+                  return await peer.engine!.pushPaths(paths);
+                } catch (err) {
+                  const r = emptyResult();
+                  r.errors.push({ path: peer.ref.target, message: (err as Error).message });
+                  return r;
+                }
+              }),
+            )
+          : [emptyResult()];
+        if (alignGit) {
+          await Promise.all(peers.map((peer) => peer.engine?.syncRemoteGit() ?? Promise.resolve()));
+        }
         return mergeResults(results);
       },
-      paths,
-      peers.length > 1 ? `Uploading to ${peers.length} servers…` : undefined,
+      paths.length ? paths : undefined,
+      !paths.length ? 'Updating remote branch…' : peers.length > 1 ? `Uploading to ${peers.length} servers…` : undefined,
     );
   }
 

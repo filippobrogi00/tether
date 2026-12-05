@@ -183,8 +183,17 @@ export class SyncEngine {
 
       for (const p of candidates) this.conflicts.delete(p);
       const actions = plan({ local, remote, base: this.base, skipped, only: candidates });
-      return this.execute(actions, local, remote, [...skipped]);
+      const result = await this.execute(actions, local, remote, [...skipped]);
+      // A branch switch dirties files and HEAD together. Align the server branch
+      // here too: the HEAD watcher can miss the event when only the files are queued.
+      await this.ensureRemoteGit();
+      return result;
     });
+  }
+
+  /** Point each server repo at the local branch. No file transfer. */
+  syncRemoteGit(): Promise<void> {
+    return this.serial(() => this.ensureRemoteGit());
   }
 
   /** Apply the user's decision for one conflicted file. */
@@ -554,7 +563,8 @@ export class SyncEngine {
 
   /**
    * The local folder's `.git` is never copied. Once the files are on the server,
-   * make that directory a repo with the same origin URL and upstream branch.
+   * make that directory a repo with the same origin URL, upstream, and current
+   * branch. Later branch switches move the server HEAD the same way.
    */
   private async ensureRemoteGit(): Promise<void> {
     let info: LocalGitInfo | undefined;

@@ -27,12 +27,16 @@ test('bootstrap command inits, adds origin, and sets upstream without fetching',
   });
   assert.match(cmd, /git init --quiet \./);
   assert.ok(cmd.includes(`git remote add origin ${shellQuote("git@github.com:Org/it's-a-repo.git")}`));
+  assert.match(cmd, /git branch -- 'feature\/servo' HEAD/);
   assert.match(cmd, /git symbolic-ref HEAD 'refs\/heads\/feature\/servo'/);
+  assert.match(cmd, /Tether: remote branch is now feature\/servo/);
   assert.match(cmd, /git config 'branch\.feature\/servo\.remote' origin/);
   assert.match(cmd, /git config 'branch\.feature\/servo\.merge' 'refs\/heads\/main'/);
   assert.doesNotMatch(cmd, /\bgit fetch\b/);
   assert.doesNotMatch(cmd, /\bgit checkout\b/);
+  assert.doesNotMatch(cmd, /\bgit switch\b/);
   assert.doesNotMatch(cmd, /\bgit reset\b/);
+  assert.doesNotMatch(cmd, /\bgit merge\b/);
 });
 
 test('readLocalGit reports origin and upstream, and ignores a plain folder', async () => {

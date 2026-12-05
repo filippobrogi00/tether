@@ -42,9 +42,11 @@ async function read(root: string): Promise<LocalGitInfo | undefined> {
 
 /**
  * Idempotent remote setup: `git init`, `remote add origin` from the local URL,
- * and the same upstream tracking `git branch -u` would write. Does not fetch,
- * checkout, or commit, so it cannot change the files that were just copied and
- * cannot wait on a credential prompt.
+ * the same upstream tracking `git branch -u` would write, and HEAD on the same
+ * branch as the local repo. Does not fetch, checkout, reset, or commit, so it
+ * cannot change the files that were just copied and cannot wait on a credential
+ * prompt. A merge or commit is not replayed: the server repo does not have the
+ * local object database (`.git/` is never copied).
  */
 export function remoteGitBootstrapCommand(remoteRoot: string, info: LocalGitInfo): string {
   const lines = [
@@ -54,9 +56,21 @@ export function remoteGitBootstrapCommand(remoteRoot: string, info: LocalGitInfo
   ];
   if (info.branch) {
     const ref = shellQuote(`refs/heads/${info.branch}`);
-    // Only an empty repo (no commits yet). Moving HEAD on a repo that already
-    // has history would point the server at a different branch than its commits.
-    lines.push(`if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then git symbolic-ref HEAD ${ref}; fi`);
+    const name = shellQuote(info.branch);
+    // Point HEAD at the local branch without touching the index or worktree.
+    // Checkout would replace the files Tether syncs. A missing branch is created
+    // at the current commit so the name exists; an existing branch is not moved.
+    lines.push(
+      [
+        `if git rev-parse --verify -q HEAD >/dev/null 2>&1; then`,
+        `  if ! git show-ref --verify --quiet ${ref}; then git branch -- ${name} HEAD || exit 1; fi`,
+        `  cur=$(git symbolic-ref -q HEAD || true)`,
+        `  if [ "$cur" != ${ref} ]; then git symbolic-ref HEAD ${ref} || exit 1; echo ${shellQuote(`Tether: remote branch is now ${info.branch}`)}; fi`,
+        `else`,
+        `  git symbolic-ref HEAD ${ref}`,
+        `fi`,
+      ].join('\n'),
+    );
   }
   if (info.originUrl) {
     const url = shellQuote(info.originUrl);
