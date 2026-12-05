@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-05
 
 - Remote git setup removes macOS AppleDouble files (`._pack-*.idx` and other `._*` files) inside the server `.git` directory. Git was reading those as pack indexes and reporting "index file is too small".
 - The server repository follows the local branch. Switching or creating a branch locally points the server at that branch as well, including a switch with no file changes. The synced files are left in place: Tether does not checkout, reset, or replay merges and commits. `.git/` is still not copied.
