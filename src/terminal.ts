@@ -185,6 +185,8 @@ export function openRemoteTerminal(
   }
 
   async function execPty(conn: Connection, cmd: string): Promise<ClientChannel> {
+    // VS Code's own terminal is xterm-256color. tmux matches `terminal-features`
+    // (including `*:RGB`) against this outer name, not against `default-terminal`.
     const pending = conn.execPty(cmd, { term: 'xterm-256color', cols, rows });
     let timer: NodeJS.Timeout;
     const timeout = new Promise<never>((_, reject) => {
@@ -389,16 +391,74 @@ function makeSessionId(name: string, remoteDir: string): string {
 }
 
 function buildShellCommand(remoteDir: string, mux: Multiplexer, sessionId: string): string {
-  const dir = shellQuote(remoteDir);
+  // tmux locks UTF-8 and glyph width to the locale of the client that starts
+  // it. OpenSSH forwards LANG; this exec channel does not, so Nerd Font Mono
+  // icons (width 1) overlap or turn into '?'. `default-terminal` / RGB in the
+  // user's tmux.conf only describe a client that already looks like a login.
+  // /bin/sh so the snippet does not depend on fish vs bash quoting.
+  const lines = [
+    ...localeSetupLines(),
+    'stty iutf8 2>/dev/null || true',
+    `cd -- ${shellQuote(remoteDir)} || exit 1`,
+    launchLine(mux, sessionId),
+  ];
+  return `exec /bin/sh -c ${shellQuote(lines.join('\n'))}`;
+}
+
+function localeSetupLines(): string[] {
+  const lines: string[] = [];
+  const lang = clientUtf8Locale();
+  if (lang) lines.push(`export LANG=${shellQuote(lang)}`);
+  const colorterm = safeToken(process.env.COLORTERM);
+  if (colorterm) lines.push(`export COLORTERM=${shellQuote(colorterm)}`);
+  lines.push(
+    // LC_ALL overrides LANG. Drop a non-UTF-8 value, then trust `locale charmap`:
+    // a locale name that is not generated on this server is still the C locale.
+    'if [ -n "${LC_ALL-}" ]; then',
+    '  case $LC_ALL in',
+    '    *[Uu][Tt][Ff]*) ;;',
+    '    *) unset LC_ALL ;;',
+    '  esac',
+    'fi',
+    'charmap=$(locale charmap 2>/dev/null || true)',
+    'case $charmap in',
+    '  UTF-8|utf8|utf-8) ;;',
+    '  *)',
+    "    loc=$(locale -a 2>/dev/null | grep -i -E '^(c|en_us)\\.utf-?8$' | head -n 1)",
+    '    if [ -z "$loc" ]; then loc=$(locale -a 2>/dev/null | grep -i utf | head -n 1); fi',
+    '    if [ -n "$loc" ]; then unset LC_ALL; export LANG="$loc"; export LC_CTYPE="$loc"; fi',
+    '    ;;',
+    'esac',
+    // VS Code sets this in its own terminal. Programs inside tmux (the prompt
+    // included) only emit truecolor when they see it or an RGB terminfo entry.
+    'if [ -z "${COLORTERM+x}" ]; then export COLORTERM=truecolor; fi',
+  );
+  return lines;
+}
+
+function launchLine(mux: Multiplexer, sessionId: string): string {
+  const id = shellQuote(sessionId);
   if (mux === 'tmux') {
     // -A attaches if the session already exists, so a new SSH connection
     // returns to the same shell instead of starting a blank one.
-    return `cd -- ${dir} && exec tmux new-session -A -s ${shellQuote(sessionId)}`;
+    // -u forces UTF-8 on tmux that still guesses from the locale.
+    return `exec tmux -u new-session -A -s ${id}`;
   }
-  if (mux === 'screen') {
-    return `cd -- ${dir} && exec screen -D -RR ${shellQuote(sessionId)}`;
+  if (mux === 'screen') return `exec screen -U -D -RR ${id}`;
+  return 'exec "$SHELL" -l';
+}
+
+function clientUtf8Locale(): string | undefined {
+  for (const key of ['LC_ALL', 'LC_CTYPE', 'LANG']) {
+    const value = process.env[key];
+    if (value && /utf-?8/i.test(value) && safeToken(value)) return value;
   }
-  return `cd -- ${dir} && exec $SHELL -l`;
+  return undefined;
+}
+
+function safeToken(value: string | undefined): string | undefined {
+  if (!value || !/^[A-Za-z0-9_.@+-]+$/.test(value)) return undefined;
+  return value;
 }
 
 /**
