@@ -52,6 +52,9 @@ export function remoteGitBootstrapCommand(remoteRoot: string, info: LocalGitInfo
   const lines = [
     `cd -- ${shellQuote(remoteRoot)} || exit 1`,
     'command -v git >/dev/null 2>&1 || exit 2',
+    // A Mac copy drops AppleDouble `._pack-*.idx` beside real pack indexes.
+    // Git opens every `*.idx` in objects/pack and errors "index file is too small".
+    `if [ -d .git ]; then find .git -name '._*' -type f -exec rm -f {} +; fi`,
     'git init --quiet . || exit 1',
   ];
   if (info.branch) {

@@ -25,6 +25,7 @@ test('bootstrap command inits, adds origin, and sets upstream without fetching',
     branch: 'feature/servo',
     upstreamBranch: 'main',
   });
+  assert.match(cmd, /find \.git -name '\._\*' -type f -exec rm -f \{\} \+/);
   assert.match(cmd, /git init --quiet \./);
   assert.ok(cmd.includes(`git remote add origin ${shellQuote("git@github.com:Org/it's-a-repo.git")}`));
   assert.match(cmd, /git branch -- 'feature\/servo' HEAD/);
