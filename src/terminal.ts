@@ -25,9 +25,10 @@ const WRITE_CHUNK = 8192;
 const DRAIN_MS = 8000;
 const START_MS = 15_000;
 /** Session option set after a UTF-8-capable tether launch; unmarked sessions are replaced once. */
-const TETHER_TERM_MARK = '2';
+const TETHER_TERM_MARK = '3';
 const CELL_WIDTH_PX = 8;
 const CELL_HEIGHT_PX = 16;
+const STARSHIP_INSTALL_MS = 120_000;
 
 /**
  * A VS Code terminal whose shell runs on the server, in the synced folder.
@@ -266,7 +267,18 @@ export function openRemoteTerminal(
       if (stopped || !shellConn || shellConn.closed) return;
       mux = await pickMultiplexer(shellConn);
       if (stopped) return;
-      const cmd = buildShellCommand(remoteDir, mux, sessionId);
+      const useStarship = await ensureStarship(shellConn, log);
+      if (stopped) return;
+      if (!isRetry) {
+        log(
+          useStarship
+            ? 'Remote terminal prompt: starship.'
+            : 'Remote terminal prompt: built-in path/git.',
+        );
+      }
+      const { rcPath, panePath } = await writePromptScripts(shellConn, sessionId, useStarship);
+      if (stopped) return;
+      const cmd = buildShellCommand(remoteDir, mux, sessionId, rcPath, panePath);
       const ch = await execPty(shellConn, cmd);
       if (stopped) {
         ch.close();
@@ -412,18 +424,25 @@ function makeSessionId(name: string, remoteDir: string): string {
   return `tether-${hash}`;
 }
 
-function buildShellCommand(remoteDir: string, mux: Multiplexer, sessionId: string): string {
+function buildShellCommand(
+  remoteDir: string,
+  mux: Multiplexer,
+  sessionId: string,
+  rcPath: string,
+  panePath: string,
+): string {
   // tmux locks UTF-8 and glyph width to the locale of the client that starts
   // it. OpenSSH forwards LANG from an interactive shell; this exec channel
   // starts from the extension host (often with empty LANG). Match a login SSH
-  // session: UTF-8 locale, TERM_PROGRAM/COLORTERM, then `$SHELL -l` before
-  // tmux/screen. /bin/sh so the snippet does not depend on fish vs bash quoting.
+  // session: UTF-8 locale, TERM_PROGRAM/COLORTERM, then an interactive shell
+  // that sources the tether prompt rc (starship or builtins+git).
   const lines = [
     ...localeSetupLines(),
     'stty iutf8 2>/dev/null || true',
+    'export PATH="$HOME/.local/bin:$PATH"',
     `cd -- ${shellQuote(remoteDir)} || exit 1`,
     ...migrateTmuxSessionLines(mux, sessionId),
-    launchLine(mux, sessionId),
+    launchLine(mux, sessionId, rcPath, panePath),
   ];
   return `exec /bin/sh -c ${shellQuote(lines.join('\n'))}`;
 }
@@ -482,21 +501,243 @@ function migrateTmuxSessionLines(mux: Multiplexer, sessionId: string): string[] 
   ];
 }
 
-function launchLine(mux: Multiplexer, sessionId: string): string {
+function paneScriptBody(rcPath: string): string {
+  const rc = shellQuote(rcPath);
+  const zdot = shellQuote(`${rcPath}.zdot`);
+  // bash --rcfile replaces bashrc; the rc sources the user's files then sets the prompt.
+  // zsh uses a temporary ZDOTDIR so startup still reaches our rc without looping.
+  return [
+    '#!/bin/sh',
+    'export PATH="$HOME/.local/bin:$PATH"',
+    'base=$(basename "${SHELL:-bash}")',
+    'case $base in',
+    '  zsh)',
+    `    mkdir -p ${zdot}`,
+    `    ln -sfn ${rc} ${zdot}/.zshrc`,
+    `    exec env ZDOTDIR=${zdot} "$SHELL" -i`,
+    '    ;;',
+    '  bash)',
+    `    exec bash --rcfile ${rc} -i`,
+    '    ;;',
+    '  *)',
+    '    if command -v bash >/dev/null 2>&1; then',
+    `      exec bash --rcfile ${rc} -i`,
+    '    fi',
+    '    exec "$SHELL" -l',
+    '    ;;',
+    'esac',
+  ].join('\n');
+}
+
+function launchLine(mux: Multiplexer, sessionId: string, rcPath: string, panePath: string): string {
   const id = shellQuote(sessionId);
+  const pane = shellQuote(panePath);
   if (mux === 'tmux') {
-    // -A attaches if the session already exists, so a new SSH connection
-    // returns to the same shell instead of starting a blank one.
-    // -u forces UTF-8 on tmux that still guesses from the locale.
-    // Login shell so profile/PAM-like env matches `ssh` then `tmux`.
-    const inner = `exec tmux -u new-session -A -s ${id} \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}`;
-    return `exec "$SHELL" -l -c ${shellQuote(inner)}`;
+    // -A attaches if the session already exists (pane command only runs for a new session).
+    return (
+      `exec tmux -u new-session -A -s ${id} /bin/sh ${pane}` +
+      ` \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}`
+    );
   }
   if (mux === 'screen') {
-    const inner = `exec screen -U -D -RR ${id}`;
-    return `exec "$SHELL" -l -c ${shellQuote(inner)}`;
+    return `exec screen -U -D -RR ${id} /bin/sh ${pane}`;
   }
-  return 'exec "$SHELL" -l';
+  return `exec /bin/sh ${pane}`;
+}
+
+async function ensureStarship(conn: Connection, log: (m: string) => void): Promise<boolean> {
+  if (conn.caps.starship !== undefined) return conn.caps.starship;
+  const onPath =
+    'export PATH="$HOME/.local/bin:$PATH"; command -v starship >/dev/null 2>&1';
+  try {
+    if ((await conn.exec(onPath)).code === 0) {
+      conn.caps.starship = true;
+      return true;
+    }
+  } catch {
+    conn.caps.starship = false;
+    return false;
+  }
+
+  log('Starship not found on the server; trying a user install into ~/.local/bin…');
+  const installCmd = [
+    'export PATH="$HOME/.local/bin:$PATH"',
+    'mkdir -p "$HOME/.local/bin"',
+    'tmp=$(mktemp)',
+    'ok=0',
+    'if command -v curl >/dev/null 2>&1; then',
+    '  curl -fsSL https://starship.rs/install.sh -o "$tmp" && ok=1',
+    'elif command -v wget >/dev/null 2>&1; then',
+    '  wget -qO "$tmp" https://starship.rs/install.sh && ok=1',
+    'fi',
+    'if [ "$ok" -eq 1 ]; then',
+    '  sh "$tmp" -y -b "$HOME/.local/bin"',
+    '  rm -f "$tmp"',
+    '  command -v starship >/dev/null 2>&1',
+    'else',
+    '  rm -f "$tmp"',
+    '  exit 1',
+    'fi',
+  ].join('\n');
+
+  try {
+    const pending = conn.exec(installCmd);
+    const result = await Promise.race([
+      pending,
+      new Promise<{ code: number | null }>((resolve) =>
+        setTimeout(() => resolve({ code: 1 }), STARSHIP_INSTALL_MS),
+      ),
+    ]);
+    // If we timed out, let the install finish in the background but do not wait.
+    void pending.catch(() => undefined);
+    const available = result.code === 0 && (await conn.exec(onPath)).code === 0;
+    conn.caps.starship = available;
+    if (available) log('Starship installed for the remote terminal prompt.');
+    else log('Starship install failed or timed out; using the built-in path/git prompt.');
+    return available;
+  } catch {
+    conn.caps.starship = false;
+    log('Starship install failed; using the built-in path/git prompt.');
+    return false;
+  }
+}
+
+async function writePromptScripts(
+  conn: Connection,
+  sessionId: string,
+  useStarship: boolean,
+): Promise<{ rcPath: string; panePath: string }> {
+  const rcPath = `/tmp/tether-prompt-${sessionId}.sh`;
+  const panePath = `${rcPath}.pane`;
+  await writeRemoteFile(conn, rcPath, promptRcBody(useStarship));
+  await writeRemoteFile(conn, panePath, paneScriptBody(rcPath));
+  await conn.exec(`chmod 700 ${shellQuote(panePath)}`);
+  return { rcPath, panePath };
+}
+
+async function writeRemoteFile(conn: Connection, remotePath: string, body: string): Promise<void> {
+  const b64 = Buffer.from(body, 'utf8').toString('base64');
+  const decode =
+    '(base64 -d 2>/dev/null || base64 --decode 2>/dev/null || openssl base64 -d 2>/dev/null)';
+  const cmd =
+    `printf '%s' ${shellQuote(b64)} | ${decode} > ${shellQuote(remotePath)} && chmod 600 ${shellQuote(remotePath)}`;
+  const result = await conn.exec(cmd);
+  if (result.code !== 0) {
+    throw new Error(result.stderr.trim() || `Could not write ${remotePath} on the server`);
+  }
+}
+
+function promptRcBody(useStarship: boolean): string {
+  // Sourced by bash --rcfile or as zsh's ZDOTDIR/.zshrc. Keep it self-contained.
+  const lines = [
+    'export PATH="$HOME/.local/bin:$PATH"',
+    'export COLORTERM="${COLORTERM:-truecolor}"',
+    'export TERM_PROGRAM="${TERM_PROGRAM:-vscode}"',
+    '',
+    'if [ -n "${BASH_VERSION-}" ]; then',
+    '  [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc',
+    '  [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"',
+    'elif [ -n "${ZSH_VERSION-}" ]; then',
+    '  if [ -f "$HOME/.zshrc" ]; then',
+    '    _tether_user_zshrc="$HOME/.zshrc"',
+    '    ZDOTDIR="$HOME"',
+    '    . "$_tether_user_zshrc"',
+    '    unset _tether_user_zshrc',
+    '  fi',
+    'fi',
+    '',
+  ];
+
+  if (useStarship) {
+    lines.push(
+      'if command -v starship >/dev/null 2>&1; then',
+      '  if [ -n "${BASH_VERSION-}" ]; then',
+      '    eval "$(starship init bash)"',
+      '  elif [ -n "${ZSH_VERSION-}" ]; then',
+      '    eval "$(starship init zsh)"',
+      '  fi',
+      '  return 0 2>/dev/null || true',
+      'fi',
+      '',
+    );
+  }
+
+  // Built-in prompt: path, git branch, +staged !dirty ?untracked (starship-like).
+  lines.push(...builtinPromptLines());
+  return lines.join('\n');
+}
+
+function builtinPromptLines(): string[] {
+  return [
+    '_tether_git_info() {',
+    '  _tether_git_branch=""; _tether_git_staged=0; _tether_git_dirty=0; _tether_git_untracked=0',
+    '  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0',
+    '  _tether_git_branch=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null) || return 0',
+    '  _tether_git_status=$(git status --porcelain=v1 2>/dev/null || true)',
+    '  while IFS= read -r line || [ -n "$line" ]; do',
+    '    [ -z "$line" ] && continue',
+    '    s1=${line%"${line#?}"}',
+    '    rest=${line#?}',
+    '    s2=${rest%"${rest#?}"}',
+    '    if [ "$s1$s2" = "??" ]; then',
+    '      _tether_git_untracked=$((_tether_git_untracked + 1))',
+    '    else',
+    '      [ "$s1" != " " ] && [ "$s1" != "?" ] && _tether_git_staged=$((_tether_git_staged + 1))',
+    '      [ "$s2" != " " ] && [ "$s2" != "?" ] && _tether_git_dirty=$((_tether_git_dirty + 1))',
+    '    fi',
+    '  done <<EOF',
+    '$_tether_git_status',
+    'EOF',
+    '}',
+    '',
+    '_tether_pwd() {',
+    '  case $PWD in',
+    '    "$HOME") printf "~" ;;',
+    '    "$HOME"/*) printf "~%s" "${PWD#$HOME}" ;;',
+    '    *) printf "%s" "$PWD" ;;',
+    '  esac',
+    '}',
+    '',
+    'if [ -n "${BASH_VERSION-}" ]; then',
+    '  _tether_bash_prompt() {',
+    '    _tether_git_info',
+    '    local git_part=""',
+    '    if [ -n "$_tether_git_branch" ]; then',
+    '      git_part=" on \\[\\033[32m\\] ${_tether_git_branch}\\[\\033[0m\\]"',
+    '      [ "$_tether_git_staged" -gt 0 ] && git_part="${git_part} \\[\\033[33m\\]+${_tether_git_staged}\\[\\033[0m\\]"',
+    '      [ "$_tether_git_dirty" -gt 0 ] && git_part="${git_part} \\[\\033[33m\\]!${_tether_git_dirty}\\[\\033[0m\\]"',
+    '      [ "$_tether_git_untracked" -gt 0 ] && git_part="${git_part} \\[\\033[36m\\]?${_tether_git_untracked}\\[\\033[0m\\]"',
+    '    fi',
+    '    PS1="\\[\\033[36m\\]$(_tether_pwd)\\[\\033[0m\\]${git_part}\\n\\[\\033[32m\\]❯\\[\\033[0m\\] "',
+    '  }',
+    '  if [ -n "${PROMPT_COMMAND-}" ]; then',
+    '    case ";${PROMPT_COMMAND};" in',
+    '      *";_tether_bash_prompt;"*) ;;',
+    '      *) PROMPT_COMMAND="_tether_bash_prompt;${PROMPT_COMMAND}" ;;',
+    '    esac',
+    '  else',
+    '    PROMPT_COMMAND=_tether_bash_prompt',
+    '  fi',
+    'elif [ -n "${ZSH_VERSION-}" ]; then',
+    '  _tether_zsh_prompt() {',
+    '    _tether_git_info',
+    '    local git_part=""',
+    '    if [ -n "$_tether_git_branch" ]; then',
+    '      git_part=" on %F{green} ${_tether_git_branch}%f"',
+    '      [ "$_tether_git_staged" -gt 0 ] && git_part="${git_part} %F{yellow}+${_tether_git_staged}%f"',
+    '      [ "$_tether_git_dirty" -gt 0 ] && git_part="${git_part} %F{yellow}!${_tether_git_dirty}%f"',
+    '      [ "$_tether_git_untracked" -gt 0 ] && git_part="${git_part} %F{cyan}?${_tether_git_untracked}%f"',
+    '    fi',
+    "    PROMPT=\"%F{cyan}\$(_tether_pwd)%f\${git_part}\"$'\\n'\"%F{green}❯%f \"",
+    '  }',
+    '  autoload -Uz add-zsh-hook 2>/dev/null || true',
+    '  if typeset -f add-zsh-hook >/dev/null 2>&1; then',
+    '    add-zsh-hook precmd _tether_zsh_prompt',
+    '  else',
+    '    precmd_functions=(_tether_zsh_prompt $precmd_functions)',
+    '  fi',
+    'fi',
+  ];
 }
 
 function clientUtf8Locale(): string | undefined {

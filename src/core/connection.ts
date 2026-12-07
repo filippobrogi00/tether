@@ -57,6 +57,8 @@ export class Connection extends EventEmitter {
     rsync?: boolean;
     tmux?: boolean;
     screen?: boolean;
+    /** Remote prompt: starship on PATH (possibly after a one-time user install). */
+    starship?: boolean;
   } = {};
   private readonly knownDirs = new Set<string>();
   private readonly makingDirs = new Map<string, Promise<void>>();
