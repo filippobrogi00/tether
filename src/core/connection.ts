@@ -159,8 +159,14 @@ export class Connection extends EventEmitter {
   }
 
   /** Run a command attached to a terminal (used for the interactive remote shell). */
-  execPty(command: string, pty: PseudoTtyOptions): Promise<ClientChannel> {
-    return new Promise((res, rej) => this.client.exec(command, { pty }, (err, ch) => (err ? rej(err) : res(ch))));
+  execPty(
+    command: string,
+    pty: PseudoTtyOptions,
+    env?: NodeJS.ProcessEnv,
+  ): Promise<ClientChannel> {
+    return new Promise((res, rej) =>
+      this.client.exec(command, { pty, env }, (err, ch) => (err ? rej(err) : res(ch))),
+    );
   }
 
   /** Open a TCP stream to host:port as seen from the server (for port forwarding). */

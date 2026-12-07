@@ -24,6 +24,10 @@ const INPUT_CAP = 64 * 1024;
 const WRITE_CHUNK = 8192;
 const DRAIN_MS = 8000;
 const START_MS = 15_000;
+/** Session option set after a UTF-8-capable tether launch; unmarked sessions are replaced once. */
+const TETHER_TERM_MARK = '2';
+const CELL_WIDTH_PX = 8;
+const CELL_HEIGHT_PX = 16;
 
 /**
  * A VS Code terminal whose shell runs on the server, in the synced folder.
@@ -62,7 +66,22 @@ export function openRemoteTerminal(
   const log = (m: string) => opts?.log?.(m);
 
   function fire(text: string) {
-    for (let i = 0; i < text.length; i += WRITE_CHUNK) output.fire(text.slice(i, i + WRITE_CHUNK));
+    // Slice on UTF-16 code units; never split a surrogate pair (Nerd Font astral glyphs).
+    let i = 0;
+    while (i < text.length) {
+      let end = Math.min(i + WRITE_CHUNK, text.length);
+      if (end < text.length) {
+        const last = text.charCodeAt(end - 1);
+        if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+      }
+      if (end <= i) end = i + 1;
+      output.fire(text.slice(i, end));
+      i = end;
+    }
+  }
+
+  function ptyPixels(): { width: number; height: number } {
+    return { width: Math.max(cols, 1) * CELL_WIDTH_PX, height: Math.max(rows, 1) * CELL_HEIGHT_PX };
   }
 
   function scheduleReattach() {
@@ -177,7 +196,8 @@ export function openRemoteTerminal(
     });
     ch.on('close', () => fail(sawExit && exitCode === 0));
     try {
-      ch.setWindow(rows, cols, 0, 0);
+      const { width, height } = ptyPixels();
+      ch.setWindow(rows, cols, height, width);
     } catch {
       /* the next resize will retry */
     }
@@ -187,7 +207,8 @@ export function openRemoteTerminal(
   async function execPty(conn: Connection, cmd: string): Promise<ClientChannel> {
     // VS Code's own terminal is xterm-256color. tmux matches `terminal-features`
     // (including `*:RGB`) against this outer name, not against `default-terminal`.
-    const pending = conn.execPty(cmd, { term: 'xterm-256color', cols, rows });
+    const { width, height } = ptyPixels();
+    const pending = conn.execPty(cmd, { term: 'xterm-256color', cols, rows, width, height }, ptyEnv());
     let timer: NodeJS.Timeout;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('The remote shell did not start')), START_MS);
@@ -318,7 +339,8 @@ export function openRemoteTerminal(
       rows = d.rows;
       cols = d.columns;
       try {
-        channel?.setWindow(rows, cols, 0, 0);
+        const { width, height } = ptyPixels();
+        channel?.setWindow(rows, cols, height, width);
       } catch {
         /* channel is being replaced */
       }
@@ -392,26 +414,40 @@ function makeSessionId(name: string, remoteDir: string): string {
 
 function buildShellCommand(remoteDir: string, mux: Multiplexer, sessionId: string): string {
   // tmux locks UTF-8 and glyph width to the locale of the client that starts
-  // it. OpenSSH forwards LANG; this exec channel does not, so Nerd Font Mono
-  // icons (width 1) overlap or turn into '?'. `default-terminal` / RGB in the
-  // user's tmux.conf only describe a client that already looks like a login.
-  // /bin/sh so the snippet does not depend on fish vs bash quoting.
+  // it. OpenSSH forwards LANG from an interactive shell; this exec channel
+  // starts from the extension host (often with empty LANG). Match a login SSH
+  // session: UTF-8 locale, TERM_PROGRAM/COLORTERM, then `$SHELL -l` before
+  // tmux/screen. /bin/sh so the snippet does not depend on fish vs bash quoting.
   const lines = [
     ...localeSetupLines(),
     'stty iutf8 2>/dev/null || true',
     `cd -- ${shellQuote(remoteDir)} || exit 1`,
+    ...migrateTmuxSessionLines(mux, sessionId),
     launchLine(mux, sessionId),
   ];
   return `exec /bin/sh -c ${shellQuote(lines.join('\n'))}`;
+}
+
+function ptyEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    COLORTERM: safeToken(process.env.COLORTERM) || 'truecolor',
+    TERM_PROGRAM: 'vscode',
+  };
+  const lang = clientUtf8Locale();
+  if (lang) {
+    env.LANG = lang;
+    env.LC_CTYPE = lang;
+  }
+  return env;
 }
 
 function localeSetupLines(): string[] {
   const lines: string[] = [];
   const lang = clientUtf8Locale();
   if (lang) lines.push(`export LANG=${shellQuote(lang)}`);
-  const colorterm = safeToken(process.env.COLORTERM);
-  if (colorterm) lines.push(`export COLORTERM=${shellQuote(colorterm)}`);
   lines.push(
+    `export COLORTERM=${shellQuote(safeToken(process.env.COLORTERM) || 'truecolor')}`,
+    'export TERM_PROGRAM=vscode',
     // LC_ALL overrides LANG. Drop a non-UTF-8 value, then trust `locale charmap`:
     // a locale name that is not generated on this server is still the C locale.
     'if [ -n "${LC_ALL-}" ]; then',
@@ -429,11 +465,21 @@ function localeSetupLines(): string[] {
     '    if [ -n "$loc" ]; then unset LC_ALL; export LANG="$loc"; export LC_CTYPE="$loc"; fi',
     '    ;;',
     'esac',
-    // VS Code sets this in its own terminal. Programs inside tmux (the prompt
-    // included) only emit truecolor when they see it or an RGB terminfo entry.
-    'if [ -z "${COLORTERM+x}" ]; then export COLORTERM=truecolor; fi',
   );
   return lines;
+}
+
+function migrateTmuxSessionLines(mux: Multiplexer, sessionId: string): string[] {
+  if (mux !== 'tmux') return [];
+  const id = shellQuote(sessionId);
+  const mark = shellQuote(TETHER_TERM_MARK);
+  // Sessions started before UTF-8/login launch keep bad glyph width until replaced.
+  return [
+    `if tmux has-session -t ${id} 2>/dev/null; then`,
+    `  v=$(tmux show-options -vt ${id} @tether_term 2>/dev/null || true)`,
+    `  if [ "$v" != ${mark} ]; then tmux kill-session -t ${id} 2>/dev/null || true; fi`,
+    'fi',
+  ];
 }
 
 function launchLine(mux: Multiplexer, sessionId: string): string {
@@ -442,9 +488,14 @@ function launchLine(mux: Multiplexer, sessionId: string): string {
     // -A attaches if the session already exists, so a new SSH connection
     // returns to the same shell instead of starting a blank one.
     // -u forces UTF-8 on tmux that still guesses from the locale.
-    return `exec tmux -u new-session -A -s ${id}`;
+    // Login shell so profile/PAM-like env matches `ssh` then `tmux`.
+    const inner = `exec tmux -u new-session -A -s ${id} \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}`;
+    return `exec "$SHELL" -l -c ${shellQuote(inner)}`;
   }
-  if (mux === 'screen') return `exec screen -U -D -RR ${id}`;
+  if (mux === 'screen') {
+    const inner = `exec screen -U -D -RR ${id}`;
+    return `exec "$SHELL" -l -c ${shellQuote(inner)}`;
+  }
   return 'exec "$SHELL" -l';
 }
 
