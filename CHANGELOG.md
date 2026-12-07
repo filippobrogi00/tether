@@ -1,9 +1,12 @@
 # Changelog
 
-## 0.6.0 — 2026-12-05
+## 0.7.0 — 2026-12-07
 
 - The remote terminal starts tmux or screen the way a Cursor SSH login does: UTF-8 locale, `COLORTERM` / `TERM_PROGRAM`, a login shell, and a one-time replace of old tether tmux sessions that were created without that. Bare exec had been leaving Nerd Font glyphs as hollow boxes.
 - The remote terminal prompt shows the path, git branch, and `+` / `!` / `?` change counts. On first use it tries a user install of starship into `~/.local/bin`; if that is missing or fails, it falls back to a built-in shell prompt that only needs `git`.
+
+## 0.6.0 — 2026-12-05
+
 - Remote git setup removes macOS AppleDouble files (`._pack-*.idx` and other `._*` files) inside the server `.git` directory. Git was reading those as pack indexes and reporting "index file is too small".
 - The server repository follows the local branch. Switching or creating a branch locally points the server at that branch as well, including a switch with no file changes. The synced files are left in place: Tether does not checkout, reset, or replay merges and commits. `.git/` is still not copied.
 - Hidden files and directories are not synced. The default ignore list skips every name that starts with `.` (`.*`), except `.vscode/`, so workspace settings still sync. A hidden file inside `.vscode` stays skipped. **Connect Folder…** leaves hidden items unchecked; `.vscode` starts checked, and any other top-level hidden file or folder can be checked back on. If `tether.ignore` is already set in your settings, reset it to pick up the new default.
