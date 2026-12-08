@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.2 — 2026-12-08
+
+- The starship prompt looks the same when you are logged in as root: the username keeps the normal colour instead of starship's default red.
+
 ## 0.7.1 — 2026-12-08
 
 - The remote terminal scrolls like a normal terminal: tmux no longer uses the alternate screen, so the mouse wheel scrolls the panel's own scrollback instead of sending Up/Down keys that recalled previous commands.

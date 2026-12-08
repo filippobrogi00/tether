@@ -644,6 +644,8 @@ function starshipToml(rightEdge: boolean): string {
     '',
     '[username]',
     'show_always = true',
+    // Same look for root: starship defaults to bold red there.
+    `style_root = 'bold yellow'`,
     `format = '[$user]($style)'`,
     '',
     '[hostname]',
