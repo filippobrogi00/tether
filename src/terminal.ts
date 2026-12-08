@@ -716,6 +716,21 @@ function promptRcBody(useStarship: boolean, rcPath: string): string {
     '',
   ];
 
+  // `sudo -i` / `sudo -s` would start root's own shell and drop this prompt; start
+  // bash on the same rc instead (the rc and starship config are readable by root).
+  lines.push(
+    'unalias sudo 2>/dev/null',
+    'sudo() {',
+    '  case "$*" in',
+    '    -i|-s)',
+    `      command sudo -H env PATH="$HOME/.local/bin:$PATH" bash --rcfile ${shellQuote(rcPath)} -i`,
+    '      ;;',
+    '    *) command sudo "$@" ;;',
+    '  esac',
+    '}',
+    '',
+  );
+
   if (useStarship) {
     lines.push(
       'if command -v starship >/dev/null 2>&1; then',
