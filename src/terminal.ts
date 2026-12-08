@@ -534,11 +534,13 @@ function launchLine(mux: Multiplexer, sessionId: string, rcPath: string, panePat
   const pane = shellQuote(panePath);
   if (mux === 'tmux') {
     // -A attaches if the session already exists (pane command only runs for a new session).
+    // smcup@/rmcup@ stop tmux using the alternate screen, so output lands in the host
+    // terminal's own scrollback and the wheel scrolls it instead of sending Up/Down keys.
+    // The override must be set before new-session so the attaching client picks it up.
     return (
-      `exec tmux -u new-session -A -s ${id} /bin/sh ${pane}` +
-      ` \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}` +
-      // Wheel scrolls tmux history (copy-mode) instead of being sent as Up/Down arrows.
-      ` \\; set-option -t ${id} mouse on`
+      `exec tmux -u set-option -sa terminal-overrides ',xterm*:smcup@:rmcup@'` +
+      ` \\; new-session -A -s ${id} /bin/sh ${pane}` +
+      ` \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}`
     );
   }
   if (mux === 'screen') {
@@ -611,7 +613,11 @@ async function writePromptScripts(
 ): Promise<{ rcPath: string; panePath: string }> {
   const rcPath = `/tmp/tether-prompt-${sessionId}.sh`;
   const panePath = `${rcPath}.pane`;
-  await writeRemoteFile(conn, rcPath, promptRcBody(useStarship));
+  await writeRemoteFile(conn, rcPath, promptRcBody(useStarship, rcPath));
+  if (useStarship) {
+    await writeRemoteFile(conn, `${rcPath}.zsh.toml`, starshipToml(true));
+    await writeRemoteFile(conn, `${rcPath}.bash.toml`, starshipToml(false));
+  }
   await writeRemoteFile(conn, panePath, paneScriptBody(rcPath));
   await conn.exec(`chmod 700 ${shellQuote(panePath)}`);
   return { rcPath, panePath };
@@ -629,7 +635,29 @@ async function writeRemoteFile(conn: Connection, remotePath: string, body: strin
   }
 }
 
-function promptRcBody(useStarship: boolean): string {
+// user@host dir on branch; Python env at the right edge. bash has no right
+// prompt in starship, so there the Python module sits on the first line.
+function starshipToml(rightEdge: boolean): string {
+  return [
+    `format = '$username$hostname$directory$git_branch$git_status${rightEdge ? '' : '$python'}$line_break$character'`,
+    ...(rightEdge ? [`right_format = '$python'`] : []),
+    '',
+    '[username]',
+    'show_always = true',
+    `format = '[$user]($style)'`,
+    '',
+    '[hostname]',
+    'ssh_only = false',
+    `format = '[@$hostname]($style) '`,
+    '',
+    '[python]',
+    `symbol = '🐍 '`,
+    `format = '[$symbol$pyenv_prefix($version )(\\($virtualenv\\))]($style)'`,
+    '',
+  ].join('\n');
+}
+
+function promptRcBody(useStarship: boolean, rcPath: string): string {
   // Sourced by bash --rcfile or as zsh's ZDOTDIR/.zshrc. Keep it self-contained.
   const lines = [
     'export PATH="$HOME/.local/bin:$PATH"',
@@ -653,6 +681,11 @@ function promptRcBody(useStarship: boolean): string {
   if (useStarship) {
     lines.push(
       'if command -v starship >/dev/null 2>&1; then',
+      '  _tether_sh=bash; [ -n "${ZSH_VERSION-}" ] && _tether_sh=zsh',
+      // Only when the user has no starship config of their own.
+      '  if [ -z "${STARSHIP_CONFIG-}" ] && [ ! -f "$HOME/.config/starship.toml" ]; then',
+      `    export STARSHIP_CONFIG=${shellQuote(rcPath)}.$_tether_sh.toml`,
+      '  fi',
       '  if [ -n "${BASH_VERSION-}" ]; then',
       '    eval "$(starship init bash)"',
       '  elif [ -n "${ZSH_VERSION-}" ]; then',
