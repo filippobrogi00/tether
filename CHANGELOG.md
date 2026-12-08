@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.3 — 2026-12-08
 
 - Scrolling up in the remote terminal shows earlier output. A tmux server that was already running still had the alternate screen, so the wheel was sent as Up and recalled the previous command.
+- `sudo -i` and `sudo -s` in the remote terminal keep the Tether prompt instead of switching to root's own shell.
 
 ## 0.7.2 — 2026-12-08
 
