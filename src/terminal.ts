@@ -536,7 +536,9 @@ function launchLine(mux: Multiplexer, sessionId: string, rcPath: string, panePat
     // -A attaches if the session already exists (pane command only runs for a new session).
     return (
       `exec tmux -u new-session -A -s ${id} /bin/sh ${pane}` +
-      ` \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}`
+      ` \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}` +
+      // Wheel scrolls tmux history (copy-mode) instead of being sent as Up/Down arrows.
+      ` \\; set-option -t ${id} mouse on`
     );
   }
   if (mux === 'screen') {
