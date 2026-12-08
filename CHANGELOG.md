@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Scrolling up in the remote terminal shows earlier output. A tmux server that was already running still had the alternate screen, so the wheel was sent as Up and recalled the previous command.
+
 ## 0.7.2 — 2026-12-08
 
 - The starship prompt looks the same when you are logged in as root: the username keeps the normal colour instead of starship's default red.

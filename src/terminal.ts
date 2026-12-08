@@ -24,8 +24,8 @@ const INPUT_CAP = 64 * 1024;
 const WRITE_CHUNK = 8192;
 const DRAIN_MS = 8000;
 const START_MS = 15_000;
-/** Session option set after a UTF-8-capable tether launch; unmarked sessions are replaced once. */
-const TETHER_TERM_MARK = '3';
+/** Private tmux socket. The default server may already have cached smcup for xterm-256color. */
+const TMUX_SOCKET = 'tether';
 const CELL_WIDTH_PX = 8;
 const CELL_HEIGHT_PX = 16;
 const STARSHIP_INSTALL_MS = 120_000;
@@ -385,7 +385,11 @@ export function openRemoteTerminal(
       release(false);
       try {
         if (conn && !conn.closed && m !== 'none') {
-          if (m === 'tmux') await conn.exec(`tmux kill-session -t ${shellQuote(id)} 2>/dev/null || true`);
+          if (m === 'tmux') {
+            await conn.exec(
+              `tmux -L ${shellQuote(TMUX_SOCKET)} kill-session -t ${shellQuote(id)} 2>/dev/null || true`,
+            );
+          }
           else if (m === 'screen') await conn.exec(`screen -S ${shellQuote(id)} -X quit 2>/dev/null || true`);
         }
       } catch {
@@ -441,7 +445,6 @@ function buildShellCommand(
     'stty iutf8 2>/dev/null || true',
     'export PATH="$HOME/.local/bin:$PATH"',
     `cd -- ${shellQuote(remoteDir)} || exit 1`,
-    ...migrateTmuxSessionLines(mux, sessionId),
     launchLine(mux, sessionId, rcPath, panePath),
   ];
   return `exec /bin/sh -c ${shellQuote(lines.join('\n'))}`;
@@ -488,19 +491,6 @@ function localeSetupLines(): string[] {
   return lines;
 }
 
-function migrateTmuxSessionLines(mux: Multiplexer, sessionId: string): string[] {
-  if (mux !== 'tmux') return [];
-  const id = shellQuote(sessionId);
-  const mark = shellQuote(TETHER_TERM_MARK);
-  // Sessions started before UTF-8/login launch keep bad glyph width until replaced.
-  return [
-    `if tmux has-session -t ${id} 2>/dev/null; then`,
-    `  v=$(tmux show-options -vt ${id} @tether_term 2>/dev/null || true)`,
-    `  if [ "$v" != ${mark} ]; then tmux kill-session -t ${id} 2>/dev/null || true; fi`,
-    'fi',
-  ];
-}
-
 function paneScriptBody(rcPath: string): string {
   const rc = shellQuote(rcPath);
   const zdot = shellQuote(`${rcPath}.zdot`);
@@ -530,23 +520,69 @@ function paneScriptBody(rcPath: string): string {
 }
 
 function launchLine(mux: Multiplexer, sessionId: string, rcPath: string, panePath: string): string {
+  if (mux === 'tmux') return tmuxLaunch(sessionId, panePath);
+  if (mux === 'screen') return screenLaunch(sessionId, panePath);
+  return `exec /bin/sh ${shellQuote(panePath)}`;
+}
+
+function tmuxLaunch(sessionId: string, panePath: string): string {
   const id = shellQuote(sessionId);
   const pane = shellQuote(panePath);
-  if (mux === 'tmux') {
-    // -A attaches if the session already exists (pane command only runs for a new session).
-    // smcup@/rmcup@ stop tmux using the alternate screen, so output lands in the host
-    // terminal's own scrollback and the wheel scrolls it instead of sending Up/Down keys.
-    // The override must be set before new-session so the attaching client picks it up.
-    return (
-      `exec tmux -u set-option -sa terminal-overrides ',xterm*:smcup@:rmcup@'` +
-      ` \\; new-session -A -s ${id} /bin/sh ${pane}` +
-      ` \\; set-option -t ${id} @tether_term ${shellQuote(TETHER_TERM_MARK)}`
-    );
-  }
-  if (mux === 'screen') {
-    return `exec screen -U -D -RR ${id} /bin/sh ${pane}`;
-  }
-  return `exec /bin/sh ${pane}`;
+  const sock = shellQuote(TMUX_SOCKET);
+  // xterm.js sends Up/Down for the wheel while the alternate screen is up, so
+  // scrolling recalls shell history. smcup@ has to be set before tmux describes
+  // the client. A set-option on the default server is too late once that server
+  // has cached xterm-256color with smcup, and a mouse binding there can turn the
+  // wheel into Up as well.
+  return [
+    '_tether_sockdir="${TMUX_TMPDIR:-${TMPDIR:-/tmp}}/tmux-$(id -u)"',
+    '_tether_cfg="${TMPDIR:-/tmp}/tether-tmux-$(id -u).conf"',
+    'cat > "$_tether_cfg" <<\'EOF\'',
+    "set -as terminal-overrides 'xterm*:smcup@:rmcup@'",
+    'set -g mouse off',
+    'EOF',
+    'chmod 600 "$_tether_cfg"',
+    `if [ -S "$_tether_sockdir/default" ] && tmux has-session -t ${id} 2>/dev/null; then`,
+    `  tmux kill-session -t ${id} 2>/dev/null || true`,
+    'fi',
+    `if [ -S "$_tether_sockdir/${TMUX_SOCKET}" ]; then`,
+    `  v=$(tmux -L ${sock} show-options -s terminal-overrides 2>/dev/null || true)`,
+    '  case "$v" in',
+    '    *smcup@*) ;;',
+    '    *)',
+    `      tmux -L ${sock} kill-server 2>/dev/null || true`,
+    `      rm -f "$_tether_sockdir/${TMUX_SOCKET}"`,
+    '      ;;',
+    '  esac',
+    'fi',
+    `if [ ! -S "$_tether_sockdir/${TMUX_SOCKET}" ]; then`,
+    `  tmux -L ${sock} -f "$_tether_cfg" start-server || exit 1`,
+    'fi',
+    // -A attaches if the session already exists (the pane command runs only for a new one).
+    `exec tmux -L ${sock} -u new-session -A -s ${id} /bin/sh ${pane}`,
+  ].join('\n');
+}
+
+function screenLaunch(sessionId: string, panePath: string): string {
+  const id = shellQuote(sessionId);
+  const pane = shellQuote(panePath);
+  // ti/te is screen's alternate screen, same wheel-to-Up behavior. A session
+  // keeps the termcap it was created with, so replace a pre-existing one once.
+  return [
+    '_tether_screen_rc="${TMPDIR:-/tmp}/tether-screen-$(id -u).conf"',
+    '_tether_screen_mark="${TMPDIR:-/tmp}/tether-screen-$(id -u)-' + sessionId + '.ok"',
+    'cat > "$_tether_screen_rc" <<\'EOF\'',
+    'altscreen off',
+    'termcapinfo xterm* ti@:te@',
+    'EOF',
+    'chmod 600 "$_tether_screen_rc"',
+    'if [ ! -f "$_tether_screen_mark" ]; then',
+    `  screen -S ${id} -X quit 2>/dev/null || true`,
+    '  : > "$_tether_screen_mark"',
+    '  chmod 600 "$_tether_screen_mark"',
+    'fi',
+    `exec env -u SCREENRC screen -c "$_tether_screen_rc" -U -D -RR ${id} /bin/sh ${pane}`,
+  ].join('\n');
 }
 
 async function ensureStarship(conn: Connection, log: (m: string) => void): Promise<boolean> {
