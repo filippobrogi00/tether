@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 — 2026-12-08
+
+- The remote terminal scrolls like a normal terminal: tmux no longer uses the alternate screen, so the mouse wheel scrolls the panel's own scrollback instead of sending Up/Down keys that recalled previous commands.
+- The starship prompt reads `user@host dir on branch`, with the Python environment at the right edge in zsh (on the first line in bash). It applies only when you have no starship config of your own.
+
 ## 0.7.0 — 2026-12-07
 
 - The remote terminal starts tmux or screen the way a Cursor SSH login does: UTF-8 locale, `COLORTERM` / `TERM_PROGRAM`, a login shell, and a one-time replace of old tether tmux sessions that were created without that. Bare exec had been leaving Nerd Font glyphs as hollow boxes.

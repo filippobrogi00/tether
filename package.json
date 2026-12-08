@@ -2,7 +2,7 @@
   "name": "tether-sync",
   "displayName": "Tether - SSH Sync",
   "description": "Work on any SSH server while every extension runs on your own machine. Two-way file sync, remote terminal and port forwarding. Nothing is installed on the server.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "filippobrogi00",
   "license": "MIT",
   "homepage": "https://github.com/filippobrogi00/tether#readme",
@@ -54,27 +54,27 @@
     "commands": [
       {
         "command": "tether.connectFolder",
-        "title": "Connect Folder\u2026",
+        "title": "Connect Folder…",
         "category": "Tether"
       },
       {
         "command": "tether.pairWithDifferent",
-        "title": "Pair with Different Servers\u2026",
+        "title": "Pair with Different Servers…",
         "category": "Tether"
       },
       {
         "command": "tether.addRemoteServer",
-        "title": "Add Remote Server\u2026",
+        "title": "Add Remote Server…",
         "category": "Tether"
       },
       {
         "command": "tether.changeFolder",
-        "title": "Change Folder\u2026",
+        "title": "Change Folder…",
         "category": "Tether"
       },
       {
         "command": "tether.restartSyncing",
-        "title": "Restart Syncing\u2026",
+        "title": "Restart Syncing…",
         "category": "Tether"
       },
       {
@@ -104,17 +104,17 @@
       },
       {
         "command": "tether.upload",
-        "title": "Upload\u2026",
+        "title": "Upload…",
         "category": "Tether"
       },
       {
         "command": "tether.download",
-        "title": "Download\u2026",
+        "title": "Download…",
         "category": "Tether"
       },
       {
         "command": "tether.relay",
-        "title": "Relay\u2026",
+        "title": "Relay…",
         "category": "Tether"
       }
     ],
@@ -135,7 +135,7 @@
     "viewsWelcome": [
       {
         "view": "explorer",
-        "contents": "Work on a server without installing anything on it.\n[Connect Folder\u2026](command:tether.connectFolder)",
+        "contents": "Work on a server without installing anything on it.\n[Connect Folder…](command:tether.connectFolder)",
         "when": "workbenchState == empty"
       }
     ],
@@ -148,7 +148,7 @@
           {
             "id": "connect",
             "title": "Connect to your server",
-            "description": "For each server, reuse the last sync settings or start fresh and choose which side's files to keep. Tether then keeps both sides in sync.\n[Connect Folder\u2026](command:tether.connectFolder)",
+            "description": "For each server, reuse the last sync settings or start fresh and choose which side's files to keep. Tether then keeps both sides in sync.\n[Connect Folder…](command:tether.connectFolder)",
             "media": {
               "markdown": "media/walkthrough-connect.md"
             },
@@ -194,7 +194,7 @@
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "description": "When Change Folder\u2026 points a server at a new path, delete the previous remote folder after you confirm. Turn off to leave the old folder on the server."
+          "description": "When Change Folder… points a server at a new path, delete the previous remote folder after you confirm. Turn off to leave the old folder on the server."
         },
         "tether.ignore": {
           "type": "array",
@@ -401,7 +401,7 @@
             "!.vscode/"
           ],
           "scope": "resource",
-          "markdownDescription": "Files and folders that are never synced, in `.gitignore` syntax. The default skips hidden files and directories (`.*`) except `.vscode/`, plus dependency folders, virtual environments, and build and cache directories (`build/`, `target/`, `dist/`, `out/`, and the language-specific caches in the list below). You can also put patterns in a `.tetherignore` or `.connectignore` file in the project root. **Connect Folder\u2026** lists the top-level files and folders first, with hidden items, build output, caches, and `.git` unchecked, and `.vscode` checked, so you can change that for this project before connecting. `.git/` is always skipped; Tether initializes a repository on the server from your local origin and follows the local branch. It does not copy commits or replay merges."
+          "markdownDescription": "Files and folders that are never synced, in `.gitignore` syntax. The default skips hidden files and directories (`.*`) except `.vscode/`, plus dependency folders, virtual environments, and build and cache directories (`build/`, `target/`, `dist/`, `out/`, and the language-specific caches in the list below). You can also put patterns in a `.tetherignore` or `.connectignore` file in the project root. **Connect Folder…** lists the top-level files and folders first, with hidden items, build output, caches, and `.git` unchecked, and `.vscode` checked, so you can change that for this project before connecting. `.git/` is always skipped; Tether initializes a repository on the server from your local origin and follows the local branch. It does not copy commits or replay merges."
         },
         "tether.respectGitignore": {
           "type": "boolean",
