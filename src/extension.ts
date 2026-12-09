@@ -15,6 +15,7 @@ import {
 import { Connection, UserCancelled } from './core/connection';
 import { RootSyncSelection } from './core/ignore';
 import { KnownHosts } from './core/knownHosts';
+import { LOCAL_LOCATION, SnapshotInfo } from './core/snapshots';
 import { SyncEngine } from './core/syncEngine';
 import { Conflict, ConflictChoice, Logger } from './core/types';
 import { VscodePrompter } from './prompter';
@@ -107,12 +108,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     'tether.resolveConflicts': () => withSession(resolveConflicts),
     'tether.forwardPort': () => withSession(forwardPort),
     'tether.forget': () => withSession(forget),
+    'tether.rollback': () => withSession(rollbackCommand),
+    'tether.compareSnapshots': () => withSession(compareSnapshotsCommand),
   };
   for (const [id, fn] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(id, fn));
   }
 
   context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(SNAPSHOT_SCHEME, {
+      async provideTextDocumentContent(uri) {
+        const q = new URLSearchParams(uri.query);
+        const gitDir = q.get('g');
+        const branch = q.get('b');
+        if (!gitDir || !branch) return '';
+        for (const sess of sessions.values()) {
+          if (sess.snapshots.gitDir !== gitDir) continue;
+          return (await sess.snapshots.read(branch, uri.path.slice(1)))?.data.toString('utf8') ?? '';
+        }
+        return '';
+      },
+    }),
     channel,
     status,
     vscode.window.onDidChangeActiveTextEditor(updateStatus),
@@ -919,6 +935,16 @@ async function showMenu(): Promise<void> {
         description: 'replace the saved hosts and folders',
         run: pairWithDifferent,
       },
+      {
+        label: '$(discard) Roll Back…',
+        description: 'put Local or a server back to an earlier backup',
+        run: () => rollbackCommand(s),
+      },
+      {
+        label: '$(diff) Compare Backups…',
+        description: 'see what a backup held against now, or against another backup',
+        run: () => compareSnapshotsCommand(s),
+      },
       { label: '$(plug) Connect Another Folder…', run: openRemote },
       { label: '$(trash) Stop Syncing This Folder…', description: 'files stay on both sides', run: () => forget(s) },
     );
@@ -1241,6 +1267,141 @@ async function forwardPort(s: Session): Promise<void> {
     'Open in Browser',
   );
   if (choice) void vscode.env.openExternal(vscode.Uri.parse(url));
+}
+
+// ---- backups (snapshots) --------------------------------------------------------
+
+const SNAPSHOT_SCHEME = 'tether-snapshot';
+
+type SnapChoice = { location: string; info: SnapshotInfo; peer?: RemotePeer };
+type SnapItem = vscode.QuickPickItem & { choice?: SnapChoice; current?: boolean };
+
+const when = (ms: number): string => new Date(ms).toLocaleString();
+
+function snapshotUri(s: Session, branch: string, file: string): vscode.Uri {
+  return vscode.Uri.from({
+    scheme: SNAPSHOT_SCHEME,
+    path: '/' + file,
+    query: new URLSearchParams({ g: s.snapshots.gitDir, b: branch }).toString(),
+  });
+}
+
+/** "Local" first, then (Remote) one row per connected server, each followed by its backups, newest first. */
+async function snapshotItems(s: Session, side: 'Local' | 'Remote' | 'both'): Promise<SnapItem[]> {
+  const items: SnapItem[] = [];
+  const group = async (label: string, location: string, peer?: RemotePeer) => {
+    const infos = await s.snapshots.list(location);
+    items.push({ label, kind: vscode.QuickPickItemKind.Separator });
+    if (!infos.length) items.push({ label: '$(circle-slash) No backups yet' });
+    for (const info of infos) {
+      items.push({
+        label: `$(history) ${when(info.time)}`,
+        description: `${info.files} file${info.files === 1 ? '' : 's'}`,
+        choice: { location, info, peer },
+      });
+    }
+  };
+  if (side !== 'Remote') await group('Local', LOCAL_LOCATION);
+  if (side !== 'Local') {
+    for (const peer of s.peers) {
+      if (peer.conn && !peer.conn.closed) await group(peer.ref.target, peer.ref.target, peer);
+    }
+  }
+  return items;
+}
+
+async function pickSide(title: string): Promise<'Local' | 'Remote' | undefined> {
+  const picked = await vscode.window.showQuickPick(
+    [
+      { label: 'Local', description: 'this computer\'s copy of the folder' },
+      { label: 'Remote', description: 'a connected server' },
+    ],
+    { title },
+  );
+  return picked?.label as 'Local' | 'Remote' | undefined;
+}
+
+async function pickSnapshot(s: Session, title: string): Promise<SnapChoice | undefined> {
+  const side = await pickSide(title);
+  if (!side) return undefined;
+  const items = await snapshotItems(s, side);
+  if (!items.some((i) => i.choice)) {
+    void vscode.window.showInformationMessage(
+      `No backups of ${side === 'Local' ? 'Local' : 'the connected servers'} yet. They are saved when a sync replaces or deletes files.`,
+    );
+    return undefined;
+  }
+  return (await vscode.window.showQuickPick(items, { title, placeHolder: 'Choose a backup' }))?.choice;
+}
+
+async function rollbackCommand(s: Session): Promise<void> {
+  const picked = await pickSnapshot(s, 'Roll back to a backup');
+  if (!picked) return;
+  const { location, info, peer } = picked;
+  if (peer && !peer.engine) throw new Error(`${location} is not connected.`);
+  const res = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `Rolling ${location} back to ${when(info.time)}…` },
+    async () => {
+      const plan = await s.snapshots.plan(location, info.branch);
+      return peer ? peer.engine!.rollbackRemote(s.snapshots, plan) : s.rollbackLocal(plan);
+    },
+  );
+  const summary = `Rolled ${location} back to ${when(info.time)}: ${res.restored} restored, ${res.removed} removed.`;
+  shared.log.info(summary);
+  if (res.errors.length) {
+    shared.log.warn(res.errors.join('\n'));
+    void vscode.window.showWarningMessage(`${summary} ${res.errors.length} failed; see the Tether log.`);
+  } else {
+    void vscode.window.showInformationMessage(summary);
+  }
+  void s.fullSync();
+}
+
+async function compareSnapshotsCommand(s: Session): Promise<void> {
+  const first = await pickSnapshot(s, 'Compare: choose the first backup');
+  if (!first) return;
+  const items: SnapItem[] = [
+    { label: 'This computer\'s current files', description: 'compare against the local folder now', current: true },
+    ...(await snapshotItems(s, 'both')),
+  ];
+  const second = await vscode.window.showQuickPick(items.filter((i) => i.choice?.info.branch !== first.info.branch), {
+    title: `Compare ${first.location} ${when(first.info.time)} with…`,
+    placeHolder: 'Choose what to compare it with',
+  });
+  if (!second || (!second.current && !second.choice)) return;
+
+  const a = first.info.branch;
+  const label = (c: SnapChoice) => `${c.location} ${when(c.info.time)}`;
+  type Row = vscode.QuickPickItem & { left: vscode.Uri; right: vscode.Uri; title: string };
+  const rows: Row[] = [];
+  if (second.current) {
+    for (const file of await s.snapshots.files(a)) {
+      const abs = path.join(s.localRoot, ...file.split('/'));
+      rows.push({
+        label: file,
+        left: snapshotUri(s, a, file),
+        right: fs.existsSync(abs) ? vscode.Uri.file(abs) : snapshotUri(s, '', file),
+        title: `${file} (${label(first)} ↔ current)`,
+      });
+    }
+  } else {
+    const b = second.choice!.info.branch;
+    for (const d of await s.snapshots.diff(a, b)) {
+      rows.push({
+        label: d.path,
+        description: d.status === 'added' ? `only in ${label(second.choice!)}` : d.status === 'deleted' ? `only in ${label(first)}` : 'differs',
+        left: d.status === 'added' ? snapshotUri(s, '', d.path) : snapshotUri(s, a, d.path),
+        right: d.status === 'deleted' ? snapshotUri(s, '', d.path) : snapshotUri(s, b, d.path),
+        title: `${d.path} (${label(first)} ↔ ${label(second.choice!)})`,
+      });
+    }
+  }
+  if (!rows.length) {
+    void vscode.window.showInformationMessage('Nothing to compare: those backups hold no differing files.');
+    return;
+  }
+  const file = await vscode.window.showQuickPick(rows, { title: `${rows.length} file${rows.length === 1 ? '' : 's'}`, placeHolder: 'Choose a file to compare' });
+  if (file) await vscode.commands.executeCommand('vscode.diff', file.left, file.right, file.title);
 }
 
 async function forget(s: Session): Promise<void> {

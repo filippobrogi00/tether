@@ -12,3 +12,4 @@ export * from './gitRemote';
 export * from './compress';
 export * from './transfer';
 export * from './relaySelection';
+export * from './snapshots';

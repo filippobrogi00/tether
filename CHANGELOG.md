@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Deletions no longer ask. Whenever a sync is about to overwrite or delete a file on this computer or on a server, the earlier copy is saved first, in a private git repository kept on this computer. Backups are named like `tether/<location>-<timestamp>`; syncs within `tether.snapshotIntervalMinutes` (10) share one, and the newest `tether.snapshotsKeep` (50) per location are kept. `tether.confirmDeletesOver` is removed.
+- New **Roll Back…** command: choose Local or Remote, then a backup (Local first, or one group per connected server). Replaced files come back, files created since are removed, and the rollback is itself backed up.
+- New **Compare Backups…** command: diff a backup against the current files or against another backup, including backups of two different servers.
 ## 0.7.5 — 2026-12-09
 
 - Remote terminal scrolling (mouse wheel, no alternate screen) now takes effect. The private tmux config was loaded by a separate `start-server` command, and the server that `new-session` started afterwards never read it, so `mouse` stayed off. The config is now passed to the `new-session` command itself.

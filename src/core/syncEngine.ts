@@ -10,6 +10,7 @@ import { IgnoreRules } from './ignore';
 import { loadManifest, saveManifest } from './manifest';
 import { MirrorWinner, PendingDeletes, plan } from './planner';
 import { mapLimit, scanLocal, scanRemote, shellQuote, statLocal } from './scan';
+import { LOCAL_LOCATION, RollbackPlan, SnapshotStore } from './snapshots';
 import {
   Action,
   Conflict,
@@ -43,6 +44,11 @@ export interface EngineOptions {
   /** Override local deletion (the extension sends files to the OS trash). */
   removeLocal?: (abs: string) => Promise<void>;
   confirmDeletes?: (pending: PendingDeletes) => Promise<boolean>;
+  /**
+   * Keeps the earlier copy of every file a sync overwrites or deletes, so either
+   * side can be rolled back. Absent means no backups.
+   */
+  snapshots?: SnapshotStore;
   /**
    * First reconcile with an empty manifest: this side replaces the other.
    * Cleared after that reconcile applies. Absent means the usual merge.
@@ -214,6 +220,7 @@ export class SyncEngine {
       const l = await statLocal(this.localAbs(rel));
       const rs = await this.conn.stat(this.remoteAbs(rel));
       const r = rs && !rs.isDir ? rs : undefined;
+      await this.snapshot({ local: l ? [rel] : [], remote: r ? [rel] : [], localNew: [], remoteNew: [] }, new Map(r ? [[rel, r]] : []));
 
       if (choice === 'both' && l && r) {
         // Keep the server's version next to the local one, then publish the local one.
@@ -275,6 +282,7 @@ export class SyncEngine {
   ): Promise<SyncResult> {
     const result = emptyResult();
     result.skippedLarge = skippedLarge;
+    const cold = this.base.size === 0;
     // A fresh start already told the user one side wins. Declining here must not
     // copy the winner and then adopt the loser's extras on the next sync.
     if (mirror && (await this.declinedDeletes(planned, alwaysConfirmDeletes))) {
@@ -300,6 +308,9 @@ export class SyncEngine {
         }
       }
     }
+
+    // Keep the earlier copy of everything this sync is about to replace or remove.
+    await this.snapshotBefore(actions, local, remote, cold);
 
     // Cold first sync: one compressed archive instead of hundreds of SFTP round-trips.
     // A fresh start uses the post-verify list so a same-size mismatch is copied, not left behind.
@@ -422,6 +433,163 @@ export class SyncEngine {
 
     await this.save();
     return result;
+  }
+
+  /** Work out what `actions` will overwrite, delete or create on each side and back it up. */
+  private async snapshotBefore(actions: Action[], local: FileMap, remote: FileMap, cold: boolean): Promise<void> {
+    if (!this.o.snapshots) return;
+    const pre = { local: new Set<string>(), remote: new Set<string>(), localNew: [] as string[], remoteNew: [] as string[] };
+    for (const a of actions) {
+      const l = local.has(a.path);
+      const r = remote.has(a.path);
+      switch (a.kind) {
+        case 'upload':
+          if (r) pre.remote.add(a.path);
+          else pre.remoteNew.push(a.path);
+          break;
+        case 'download':
+          if (l) pre.local.add(a.path);
+          else pre.localNew.push(a.path);
+          break;
+        case 'deleteRemote':
+          if (r) pre.remote.add(a.path);
+          break;
+        case 'deleteLocal':
+          if (l) pre.local.add(a.path);
+          break;
+        case 'conflict':
+          // Settled by policy later; either side may lose its copy.
+          if (this.o.conflictPolicy === 'ask') break;
+          if (l) pre.local.add(a.path);
+          if (r) pre.remote.add(a.path);
+          break;
+      }
+    }
+    // The first sync copies everything: listing every new file would only bloat the snapshot.
+    if (cold) {
+      pre.localNew = [];
+      pre.remoteNew = [];
+    }
+    await this.snapshot(pre, remote);
+  }
+
+  /**
+   * Save the current copy of each listed file on each side as that side's snapshot.
+   * Never throws: a failed backup is logged and the sync goes on.
+   */
+  private async snapshot(
+    pre: { local: Iterable<string>; remote: Iterable<string>; localNew: string[]; remoteNew: string[] },
+    remoteStats: FileMap,
+  ): Promise<void> {
+    const store = this.o.snapshots;
+    if (!store) return;
+    const localPaths = [...pre.local];
+    const remotePaths = [...pre.remote];
+    if (!localPaths.length && !remotePaths.length && !pre.localNew.length && !pre.remoteNew.length) return;
+    let tmp: string | undefined;
+    try {
+      const localSrc = new Map<string, string>();
+      for (const p of localPaths) {
+        if (await statLocal(this.localAbs(p))) localSrc.set(p, this.localAbs(p));
+      }
+      const remoteSrc = new Map<string, string>();
+      if (remotePaths.length) {
+        tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), '.tether-snap-'));
+        const dir = tmp;
+        await mapLimit(remotePaths, this.o.concurrency, async (p) => {
+          const dest = path.join(dir, String(remoteSrc.size + 1) + '-' + crypto.randomBytes(3).toString('hex'));
+          try {
+            await this.conn.get(this.remoteAbs(p), dest);
+            const mode = remoteStats.get(p)?.mode;
+            if (this.posixLocal && mode !== undefined) await fs.promises.chmod(dest, mode & 0o777);
+            remoteSrc.set(p, dest);
+          } catch (err) {
+            this.o.log.warn(`Could not back up ${p} from ${this.remoteName}: ${(err as Error).message}`);
+          }
+        });
+      }
+      await store.record(LOCAL_LOCATION, localSrc, pre.localNew);
+      await store.record(this.remoteName, remoteSrc, pre.remoteNew);
+    } catch (err) {
+      this.o.log.warn(`Could not save a backup before syncing: ${(err as Error).message}`);
+    } finally {
+      if (tmp) await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /** The name this server goes by in snapshots and in the rollback menus. */
+  get remoteName(): string {
+    return this.o.sshTarget ?? `${this.conn.host.user}@${this.conn.host.hostName}`;
+  }
+
+  /**
+   * Put the server's files back as a snapshot recorded them. What this replaces
+   * is backed up first. The next sync brings this computer in line.
+   */
+  rollbackRemote(store: SnapshotStore, rollback: RollbackPlan): Promise<{ restored: number; removed: number; errors: string[] }> {
+    return this.serial(async () => {
+      const paths = [...rollback.restore.keys(), ...rollback.remove];
+      const stats: FileMap = new Map();
+      await mapLimit(paths, this.o.concurrency, async (p) => {
+        const st = await this.conn.stat(this.remoteAbs(p));
+        if (st && !st.isDir) stats.set(p, { size: st.size, mtime: st.mtime, mode: st.mode });
+      });
+      await this.snapshot(
+        {
+          remote: stats.keys(),
+          local: [],
+          localNew: [],
+          remoteNew: [...rollback.restore.keys()].filter((p) => !stats.has(p)),
+        },
+        stats,
+      );
+
+      const errors: string[] = [];
+      let restored = 0;
+      let removed = 0;
+      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), '.tether-rollback-'));
+      try {
+        const work: (() => Promise<void>)[] = [];
+        for (const [p, branch] of rollback.restore) {
+          work.push(async () => {
+            const copy = await store.read(branch, p);
+            if (!copy) throw new Error(`Snapshot ${branch} has no copy of ${p}`);
+            const snap = path.join(tmpDir, crypto.randomBytes(6).toString('hex'));
+            await fs.promises.writeFile(snap, copy.data);
+            const target = this.remoteAbs(p);
+            await this.conn.mkdirp(dirname(target));
+            const tmp = tempName(target, '/');
+            try {
+              await this.conn.put(snap, tmp, { stable: true });
+              await this.conn.chmod(tmp, copy.mode & 0o111 ? 0o755 : (stats.get(p)?.mode ?? 0o644));
+              await this.conn.rename(tmp, target);
+            } catch (err) {
+              await this.conn.unlink(tmp).catch(() => undefined);
+              throw err;
+            }
+            restored++;
+          });
+        }
+        for (const p of rollback.remove) {
+          if (!stats.has(p)) continue;
+          work.push(async () => {
+            await this.deleteRemote(p, true);
+            removed++;
+          });
+        }
+        const names = [...rollback.restore.keys(), ...rollback.remove.filter((p) => stats.has(p))];
+        await mapLimit(work, this.o.concurrency, async (fn) => {
+          try {
+            await fn();
+          } catch (err) {
+            errors.push(`${names[work.indexOf(fn)] ?? ''}: ${(err as Error).message}`);
+          }
+        });
+      } finally {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      return { restored, removed, errors };
+    });
   }
 
   private async upload(rel: string, existingRemote?: FileStat): Promise<void> {

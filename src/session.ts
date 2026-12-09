@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -7,7 +8,7 @@ import { Connection, UserCancelled } from './core/connection';
 import { DEFAULT_IGNORES, IgnoreRules } from './core/ignore';
 import { KnownHosts } from './core/knownHosts';
 import { deleteManifest } from './core/manifest';
-import { pendingDeleteMessage } from './core/planner';
+import { LOCAL_LOCATION, RollbackPlan, SnapshotStore } from './core/snapshots';
 import { SyncEngine } from './core/syncEngine';
 import { remoteRemove } from './core/transfer';
 import { ConflictPolicy, Logger, SyncResult } from './core/types';
@@ -151,6 +152,77 @@ export class Session implements vscode.Disposable {
     for (const ref of allRemotes(binding)) {
       this.peers.push({ ref, remoteRoot: '', remoteViewActive: false });
     }
+    const session = this;
+    this.snapshots = new SnapshotStore(
+      path.join(
+        shared.context.globalStorageUri.fsPath,
+        'snapshots',
+        `${crypto.createHash('sha1').update(this.localRoot).digest('hex').slice(0, 16)}.git`,
+      ),
+      {
+        get intervalMs() {
+          return Math.max(0, session.config('snapshotIntervalMinutes', 10)) * 60_000;
+        },
+        get keep() {
+          return Math.max(1, session.config('snapshotsKeep', 50));
+        },
+        log: shared.log,
+      },
+    );
+  }
+
+  /** Earlier copies of files a sync replaced or removed, for rollback. Shared by Local and every server. */
+  readonly snapshots: SnapshotStore;
+
+  /**
+   * Put this computer's files back as a snapshot recorded them. What this
+   * replaces is backed up first; syncing then carries the result to the servers.
+   */
+  async rollbackLocal(plan: RollbackPlan): Promise<{ restored: number; removed: number; errors: string[] }> {
+    const abs = (rel: string) => path.join(this.localRoot, ...rel.split('/'));
+    const safe = (rel: string) => !rel.split('/').includes('..');
+    const restore = [...plan.restore].filter(([rel]) => safe(rel));
+    const remove = plan.remove.filter(safe);
+    const existing = new Map<string, string>();
+    for (const rel of [...restore.map(([r]) => r), ...remove]) {
+      if (fs.existsSync(abs(rel)) && fs.statSync(abs(rel)).isFile()) existing.set(rel, abs(rel));
+    }
+    await this.snapshots.record(
+      LOCAL_LOCATION,
+      existing,
+      restore.map(([r]) => r).filter((r) => !existing.has(r)),
+    );
+    const errors: string[] = [];
+    let restored = 0;
+    let removed = 0;
+    for (const [rel, branch] of restore) {
+      try {
+        const copy = await this.snapshots.read(branch, rel);
+        if (!copy) throw new Error(`Snapshot ${branch} has no copy`);
+        const target = abs(rel);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        const tmp = `${target}.${crypto.randomBytes(4).toString('hex')}.tether-tmp`;
+        await fs.promises.writeFile(tmp, copy.data);
+        if (process.platform !== 'win32') await fs.promises.chmod(tmp, copy.mode & 0o111 ? 0o755 : 0o644);
+        await fs.promises.rename(tmp, target);
+        restored++;
+      } catch (err) {
+        errors.push(`${rel}: ${(err as Error).message}`);
+      }
+    }
+    for (const rel of remove) {
+      if (!existing.has(rel)) continue;
+      try {
+        const uri = vscode.Uri.file(abs(rel));
+        await vscode.workspace.fs.delete(uri, { useTrash: true }).then(undefined, () =>
+          vscode.workspace.fs.delete(uri, { useTrash: false }),
+        );
+        removed++;
+      } catch (err) {
+        errors.push(`${rel}: ${(err as Error).message}`);
+      }
+    }
+    return { restored, removed, errors };
   }
 
   get localRoot(): string {
@@ -637,9 +709,9 @@ export class Session implements vscode.Disposable {
       get conflictPolicy() {
         return session.config<ConflictPolicy>('conflictPolicy', 'ask');
       },
-      get confirmDeletesOver() {
-        return session.config('confirmDeletesOver', 25);
-      },
+      // Deletions go ahead without asking: the earlier copy is kept as a snapshot (see `snapshots`).
+      confirmDeletesOver: Number.MAX_SAFE_INTEGER,
+      snapshots: this.snapshots,
       get compressTransfers() {
         return session.config('compressTransfers', true);
       },
@@ -655,23 +727,6 @@ export class Session implements vscode.Disposable {
         if (this.state === 'paused' || this.state === 'stopped' || this.state === 'offline') return;
         this.detail = `${peer.ref.target}: ${detail}`;
         this.changed.fire();
-      },
-      confirmDeletes: async (pending) => {
-        const samples: string[] = [];
-        if (pending.sampleRemote.length) samples.push('In remote:', ...pending.sampleRemote);
-        if (pending.sampleLocal.length) samples.push('In local:', ...pending.sampleLocal);
-        const go =
-          pending.deleteRemote > 0 && pending.deleteLocal > 0
-            ? 'Delete These Files'
-            : pending.deleteRemote > 0
-              ? 'Delete on Server'
-              : 'Delete Locally';
-        const choice = await vscode.window.showWarningMessage(
-          pendingDeleteMessage(peer.ref.target, pending),
-          { modal: true, detail: `${samples.join('\n')}\n\nChoose Cancel to pause syncing and review.` },
-          go,
-        );
-        return choice === go;
       },
       initialMirror: mirror,
       onProgress: (done, total) => {
