@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The remote terminal starts as root again. Prompt files in `/tmp` left by another user could not be overwritten (`Permission denied`), so the shell never started; they are now removed before being rewritten.
+
 ## 0.7.4 — 2026-12-09
 
 - The remote terminal wheel scrolls tmux's history in copy-mode instead of recalling the previous command, even when the host terminal still turns the wheel into Up/Down. tmux mouse mode is on, so select text with Shift (Option on macOS) held.

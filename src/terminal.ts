@@ -666,8 +666,10 @@ async function writeRemoteFile(conn: Connection, remotePath: string, body: strin
   const b64 = Buffer.from(body, 'utf8').toString('base64');
   const decode =
     '(base64 -d 2>/dev/null || base64 --decode 2>/dev/null || openssl base64 -d 2>/dev/null)';
+  // A file left in /tmp by another user (same session id) cannot be opened for writing even by
+  // root when the server sets fs.protected_regular, so unlink it first; root may unlink in /tmp.
   const cmd =
-    `printf '%s' ${shellQuote(b64)} | ${decode} > ${shellQuote(remotePath)} && chmod 600 ${shellQuote(remotePath)}`;
+    `rm -f ${shellQuote(remotePath)} && printf '%s' ${shellQuote(b64)} | ${decode} > ${shellQuote(remotePath)} && chmod 600 ${shellQuote(remotePath)}`;
   const result = await conn.exec(cmd);
   if (result.code !== 0) {
     throw new Error(result.stderr.trim() || `Could not write ${remotePath} on the server`);
