@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — 2026-12-09
 
 - Each remote terminal's tmux (or screen) session is named `tether-<YYYYMMDD-HHMMSS>` after when it was opened, so `tmux -L tether ls` shows which sessions are still running. Renaming the terminal in VS Code renames the session to `tether-<name>-<timestamp>`. Terminals no longer reuse a session name across windows: a new terminal always starts a new session, and an older one keeps running until it is terminated.
 - Opening a Remote Terminal on a server that already has tmux sessions running asks whether to attach to one or start a new one. Each session shows when it started, how many clients are attached, the last command typed in it, and the foreground program when something is running. The last command is recorded by the terminal's prompt, so sessions started before this version show only the running program.
