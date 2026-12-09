@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.4 — 2026-12-09
+
+- The remote terminal wheel scrolls tmux's history in copy-mode instead of recalling the previous command, even when the host terminal still turns the wheel into Up/Down. tmux mouse mode is on, so select text with Shift (Option on macOS) held.
+- The built-in prompt (used when starship isn't available) starts with `user@host`, like the starship one.
+
 ## 0.7.3 — 2026-12-08
 
 - Scrolling up in the remote terminal shows earlier output. A tmux server that was already running still had the alternate screen, so the wheel was sent as Up and recalled the previous command.

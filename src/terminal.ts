@@ -532,14 +532,16 @@ function tmuxLaunch(sessionId: string, panePath: string): string {
   // xterm.js sends Up/Down for the wheel while the alternate screen is up, so
   // scrolling recalls shell history. smcup@ has to be set before tmux describes
   // the client. A set-option on the default server is too late once that server
-  // has cached xterm-256color with smcup, and a mouse binding there can turn the
-  // wheel into Up as well.
+  // has cached xterm-256color with smcup. Mouse mode makes the wheel a mouse
+  // event that tmux turns into copy-mode scrolling, whatever the host terminal
+  // does with the alternate screen. It is also set after start-server because
+  // the config file is only read when the server starts.
   return [
     '_tether_sockdir="${TMUX_TMPDIR:-${TMPDIR:-/tmp}}/tmux-$(id -u)"',
     '_tether_cfg="${TMPDIR:-/tmp}/tether-tmux-$(id -u).conf"',
     'cat > "$_tether_cfg" <<\'EOF\'',
     "set -as terminal-overrides 'xterm*:smcup@:rmcup@'",
-    'set -g mouse off',
+    'set -g mouse on',
     'EOF',
     'chmod 600 "$_tether_cfg"',
     `if [ -S "$_tether_sockdir/default" ] && tmux has-session -t ${id} 2>/dev/null; then`,
@@ -558,6 +560,7 @@ function tmuxLaunch(sessionId: string, panePath: string): string {
     `if [ ! -S "$_tether_sockdir/${TMUX_SOCKET}" ]; then`,
     `  tmux -L ${sock} -f "$_tether_cfg" start-server || exit 1`,
     'fi',
+    `tmux -L ${sock} set-option -g mouse on 2>/dev/null || true`,
     // -A attaches if the session already exists (the pane command runs only for a new one).
     `exec tmux -L ${sock} -u new-session -A -s ${id} /bin/sh ${pane}`,
   ].join('\n');
@@ -757,6 +760,8 @@ function promptRcBody(useStarship: boolean, rcPath: string): string {
 
 function builtinPromptLines(): string[] {
   return [
+    '_tether_uh="$(id -un 2>/dev/null)@$(hostname 2>/dev/null || uname -n 2>/dev/null)"',
+    '',
     '_tether_git_info() {',
     '  _tether_git_branch=""; _tether_git_staged=0; _tether_git_dirty=0; _tether_git_untracked=0',
     '  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0',
@@ -796,7 +801,7 @@ function builtinPromptLines(): string[] {
     '      [ "$_tether_git_dirty" -gt 0 ] && git_part="${git_part} \\[\\033[33m\\]!${_tether_git_dirty}\\[\\033[0m\\]"',
     '      [ "$_tether_git_untracked" -gt 0 ] && git_part="${git_part} \\[\\033[36m\\]?${_tether_git_untracked}\\[\\033[0m\\]"',
     '    fi',
-    '    PS1="\\[\\033[36m\\]$(_tether_pwd)\\[\\033[0m\\]${git_part}\\n\\[\\033[32m\\]❯\\[\\033[0m\\] "',
+    '    PS1="\\[\\033[33m\\]${_tether_uh}\\[\\033[0m\\] \\[\\033[36m\\]$(_tether_pwd)\\[\\033[0m\\]${git_part}\\n\\[\\033[32m\\]❯\\[\\033[0m\\] "',
     '  }',
     '  if [ -n "${PROMPT_COMMAND-}" ]; then',
     '    case ";${PROMPT_COMMAND};" in',
@@ -816,7 +821,7 @@ function builtinPromptLines(): string[] {
     '      [ "$_tether_git_dirty" -gt 0 ] && git_part="${git_part} %F{yellow}!${_tether_git_dirty}%f"',
     '      [ "$_tether_git_untracked" -gt 0 ] && git_part="${git_part} %F{cyan}?${_tether_git_untracked}%f"',
     '    fi',
-    "    PROMPT=\"%F{cyan}\$(_tether_pwd)%f\${git_part}\"$'\\n'\"%F{green}❯%f \"",
+    "    PROMPT=\"%F{yellow}\${_tether_uh}%f %F{cyan}\$(_tether_pwd)%f\${git_part}\"$'\\n'\"%F{green}❯%f \"",
     '  }',
     '  autoload -Uz add-zsh-hook 2>/dev/null || true',
     '  if typeset -f add-zsh-hook >/dev/null 2>&1; then',
