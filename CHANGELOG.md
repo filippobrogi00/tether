@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.5 — 2026-12-09
 
 - Remote terminal scrolling (mouse wheel, no alternate screen) now takes effect. The private tmux config was loaded by a separate `start-server` command, and the server that `new-session` started afterwards never read it, so `mouse` stayed off. The config is now passed to the `new-session` command itself.
 - The remote terminal starts as root again. Prompt files in `/tmp` left by another user could not be overwritten (`Permission denied`), so the shell never started; they are now removed before being rewritten.
