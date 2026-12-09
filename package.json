@@ -113,6 +113,11 @@
         "category": "Tether"
       },
       {
+        "command": "tether.showUsage",
+        "title": "Storage Used…",
+        "category": "Tether"
+      },
+      {
         "command": "tether.rollback",
         "title": "Roll Back…",
         "category": "Tether"

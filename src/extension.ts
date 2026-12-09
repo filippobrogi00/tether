@@ -16,7 +16,7 @@ import { Connection, UserCancelled } from './core/connection';
 import { RootSyncSelection } from './core/ignore';
 import { KnownHosts } from './core/knownHosts';
 import { LOCAL_LOCATION, SnapshotInfo } from './core/snapshots';
-import { SyncEngine } from './core/syncEngine';
+import { SyncEngine, Usage } from './core/syncEngine';
 import { Conflict, ConflictChoice, Logger } from './core/types';
 import { VscodePrompter } from './prompter';
 import {
@@ -108,6 +108,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     'tether.resolveConflicts': () => withSession(resolveConflicts),
     'tether.forwardPort': () => withSession(forwardPort),
     'tether.forget': () => withSession(forget),
+    'tether.showUsage': () => withSession(showUsageCommand),
     'tether.rollback': () => withSession(rollbackCommand),
     'tether.compareSnapshots': () => withSession(compareSnapshotsCommand),
   };
@@ -868,6 +869,11 @@ async function showMenu(): Promise<void> {
           run: () => (s.state === 'paused' ? s.resume() : s.fullSync()),
         },
         { label: '$(terminal) Remote Terminal', run: () => s.openTerminal() },
+        {
+          label: '$(database) Storage Used…',
+          description: 'total size of the synced files, here and on each server',
+          run: () => showUsageCommand(s),
+        },
         (() => {
           syncRemoteViewActive(s);
           const openCount = s.peers.filter((p) => p.remoteViewActive).length;
@@ -1267,6 +1273,62 @@ async function forwardPort(s: Session): Promise<void> {
     'Open in Browser',
   );
   if (choice) void vscode.env.openExternal(vscode.Uri.parse(url));
+}
+
+// ---- storage used -----------------------------------------------------------------
+
+function formatBytes(n: number): string {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${i === 0 ? v : v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+async function showUsageCommand(s: Session): Promise<void> {
+  const peers = s.peers.filter((p) => p.engine && p.conn && !p.conn.closed);
+  if (!peers.length) {
+    void vscode.window.showInformationMessage('Connect to a server first to compare sizes.');
+    return;
+  }
+  const results = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'Measuring synced files…' },
+    async () => {
+      const out: { peer: RemotePeer; local: Usage; remote: Usage; skippedLarge: number }[] = [];
+      for (const peer of peers) out.push({ peer, ...(await peer.engine!.measure()) });
+      return out;
+    },
+  );
+  const local = results[0].local;
+  const count = (u: Usage) => `${u.files.toLocaleString()} file${u.files === 1 ? '' : 's'}`;
+  const items: vscode.QuickPickItem[] = [
+    {
+      label: '$(device-desktop) Local',
+      description: `${formatBytes(local.bytes)} (${local.bytes.toLocaleString()} bytes)`,
+      detail: count(local),
+    },
+  ];
+  for (const { peer, remote } of results) {
+    const same = remote.bytes === local.bytes && remote.files === local.files;
+    const gap = Math.abs(remote.bytes - local.bytes);
+    items.push({
+      label: `$(server) ${peer.ref.target}`,
+      description: `${formatBytes(remote.bytes)} (${remote.bytes.toLocaleString()} bytes)`,
+      detail: same
+        ? `${count(remote)} · matches Local`
+        : `${count(remote)} · differs from Local by ${formatBytes(gap)}, so changes are still waiting to sync`,
+    });
+  }
+  const skipped = Math.max(...results.map((r) => r.skippedLarge));
+  await vscode.window.showQuickPick(items, {
+    title: 'Storage used by synced files',
+    placeHolder: skipped
+      ? `${skipped} file${skipped === 1 ? '' : 's'} over ${vscode.workspace.getConfiguration('tether', s.folder.uri).get('maxFileSizeMB', 100)} MB are not counted`
+      : 'Ignored files are not counted',
+  });
 }
 
 // ---- backups (snapshots) --------------------------------------------------------

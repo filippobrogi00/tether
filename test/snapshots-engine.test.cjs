@@ -146,3 +146,18 @@ test('the first sync does not list every new file', async () => {
   await engine.reconcile();
   assert.equal((await snapshots.list()).length, 0);
 });
+
+test('measure totals the files on each side and sees a difference before it syncs', async () => {
+  const { LOCAL, engine, w } = setup();
+  await engine.init();
+  w(LOCAL, 'a.txt', '12345');
+  w(LOCAL, 'dir/b.txt', '1234567890');
+  await engine.reconcile();
+  const same = await engine.measure();
+  assert.deepEqual([same.local, same.remote], [{ files: 2, bytes: 15 }, { files: 2, bytes: 15 }]);
+
+  w(LOCAL, 'c.txt', '123'); // not synced yet
+  const apart = await engine.measure();
+  assert.deepEqual([apart.local, apart.remote], [{ files: 3, bytes: 18 }, { files: 2, bytes: 15 }]);
+  assert.equal(apart.skippedLarge, 0);
+});

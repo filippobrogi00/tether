@@ -66,6 +66,7 @@ All under **Tether** in the Command Palette; most also live in the status-bar me
 | **Add Remote Server…** | While connected, pair another server with this folder. Choose that server's last sync settings or start fresh and decide which side's files to keep. |
 | **Change Folder…** | While connected, point one server at a different remote folder and sync again. Deletes the old remote folder by default (`tether.cleanupOldRemoteOnChangeFolder`). |
 | **Restart Syncing…** | While connected, clear local sync agreement for all paired servers and reconcile again like a first connect (merge unique files; review differing ones). |
+| **Storage Used…** | Total size and file count of the synced files on this computer and on each connected server. They match when everything is synced; otherwise the difference is shown. Ignored files and files over the size limit are not counted. |
 | **Roll Back…** | Choose **Local** or **Remote**, then a backup: Local first, or one row per connected server, each listing its backups by date. Files that sync replaced or deleted since then come back, files it created are removed, and the next sync carries the result to the other side. What the rollback replaces is backed up first. |
 | **Compare Backups…** | Pick a backup, then compare its files with this computer's current files or with another backup (of Local or of a server) in the diff editor. |
 | **Remote Terminal** | Shell on a paired server (pick the host when several are connected). |

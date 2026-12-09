@@ -23,6 +23,12 @@ import {
   SyncResult,
 } from './types';
 
+/** How many files and bytes one side holds. */
+export interface Usage {
+  files: number;
+  bytes: number;
+}
+
 export interface EngineOptions {
   localRoot: string;
   /** Absolute path on the server (use Connection.resolvePath first). */
@@ -206,6 +212,18 @@ export class SyncEngine {
       // here too: the HEAD watcher can miss the event when only the files are queued.
       await this.ensureRemoteGit();
       return result;
+    });
+  }
+
+  /** Totals for each side over the files sync tracks (ignore rules and size limit applied). */
+  measure(): Promise<{ local: Usage; remote: Usage; skippedLarge: number }> {
+    return this.serial(async () => {
+      this.ig = this.o.loadIgnore();
+      const [l, r] = await Promise.all([
+        scanLocal(this.o.localRoot, this.ig, this.o.maxFileSize),
+        scanRemote(this.conn, this.o.remoteRoot, this.ig, this.o.maxFileSize, this.o.log),
+      ]);
+      return { local: usageOf(l.files), remote: usageOf(r.files), skippedLarge: new Set([...l.skipped, ...r.skipped]).size };
     });
   }
 
@@ -832,6 +850,12 @@ export class SyncEngine {
       if (!(await statLocal(this.localAbs(candidate)))) return candidate;
     }
   }
+}
+
+function usageOf(files: FileMap): Usage {
+  let bytes = 0;
+  for (const st of files.values()) bytes += st.size;
+  return { files: files.size, bytes };
 }
 
 function emptyResult(): SyncResult {

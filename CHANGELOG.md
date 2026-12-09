@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New **Storage Used…** command: the total size of the synced files on this computer and on each connected server, and whether they match.
+
 ## 0.8.0 — 2026-12-09
 
 - Deletions no longer ask. Whenever a sync is about to overwrite or delete a file on this computer or on a server, the earlier copy is saved first, in a private git repository kept on this computer. Backups are named like `tether/<location>-<timestamp>`; syncs within `tether.snapshotIntervalMinutes` (10) share one, and the newest `tether.snapshotsKeep` (50) per location are kept. `tether.confirmDeletesOver` is removed.
