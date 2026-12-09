@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A remote terminal's tmux session is now named after the terminal (`Pynq`, `Pynq-2`, or whatever you rename it to), with no `tether-` prefix or timestamp. The start time is shown in the session picker instead. A new terminal always gets a free name, so it can no longer attach to an existing session by accident.
+- The session picker lists every tmux session on the server, including ones you started yourself on your own tmux server, and marks Tether's with a blue icon and "Tether". Attaching to one of yours changes nothing: no Tether config, no renaming, and closing the terminal never kills it.
+- Tether no longer kills a session on the default tmux server that has the same name as its own; that cleanup was for session names from old versions.
+- The README is much shorter.
+
 ## 0.9.0 — 2026-12-09
 
 - Each remote terminal's tmux (or screen) session is named `tether-<YYYYMMDD-HHMMSS>` after when it was opened, so `tmux -L tether ls` shows which sessions are still running. Renaming the terminal in VS Code renames the session to `tether-<name>-<timestamp>`. Terminals no longer reuse a session name across windows: a new terminal always starts a new session, and an older one keeps running until it is terminated.

@@ -42,7 +42,7 @@ export function openRemoteTerminal(
   remoteDir: string,
   name: string,
   onCommand: () => void,
-  opts?: { log?: (m: string) => void; attach?: string },
+  opts?: { log?: (m: string) => void; session?: { id: string; external?: boolean } },
 ): RemoteTerminalHandle {
   const output = new vscode.EventEmitter<string>();
   const closed = new vscode.EventEmitter<number | void>();
@@ -62,9 +62,9 @@ export function openRemoteTerminal(
   let retryTimer: NodeJS.Timeout | undefined;
   let nameTimer: NodeJS.Timeout | undefined;
   let inputBuf = '';
-  const resumed = opts?.attach ? parseSessionId(opts.attach) : undefined;
-  const stamp = resumed?.stamp ?? uniqueStamp();
-  let sessionId = opts?.attach ?? `tether-${stamp}`;
+  // A session of the user's own tmux is joined as is: no Tether config, no rename, never killed.
+  const external = !!opts?.session?.external;
+  let sessionId = opts?.session?.id ?? sessionNameFor(name, []);
   let renameInFlight: Promise<void> | undefined;
   let renameFailedFor = '';
 
@@ -271,9 +271,9 @@ export function openRemoteTerminal(
       if (stopped || !shellConn || shellConn.closed) return;
       mux = await pickMultiplexer(shellConn);
       if (stopped) return;
-      const useStarship = await ensureStarship(shellConn, log);
+      const useStarship = !external && (await ensureStarship(shellConn, log));
       if (stopped) return;
-      if (!isRetry) {
+      if (!isRetry && !external) {
         log(
           useStarship
             ? 'Remote terminal prompt: starship.'
@@ -282,9 +282,9 @@ export function openRemoteTerminal(
       }
       await renameInFlight;
       if (stopped || !shellConn || shellConn.closed) return;
-      const { rcPath, panePath } = await writePromptScripts(shellConn, sessionId, useStarship);
+      const scripts = external ? undefined : await writePromptScripts(shellConn, sessionId, useStarship);
       if (stopped) return;
-      const cmd = buildShellCommand(remoteDir, mux, sessionId, rcPath, panePath);
+      const cmd = buildShellCommand(remoteDir, mux, sessionId, scripts, external);
       const ch = await execPty(shellConn, cmd);
       if (stopped) {
         ch.close();
@@ -293,7 +293,7 @@ export function openRemoteTerminal(
       bind(ch);
       retry = 0;
       if (isRetry) {
-        const how = mux === 'none' ? 'started a new shell' : `reattached to ${mux} (${sessionId})`;
+        const how = mux === 'none' ? 'started a new shell' : `reattached to ${mux} session ${sessionId}`;
         fire(`Tether: ${how}.\r\n`);
         log(`Remote terminal ${how}.`);
       } else if (mux === 'none') {
@@ -368,19 +368,13 @@ export function openRemoteTerminal(
 
   const green = new vscode.ThemeColor('testing.iconPassed');
   const terminal = vscode.window.createTerminal({
-    name: resumed?.label || name,
+    name: opts?.session && !external ? sessionId : name,
     pty,
     iconPath: new vscode.ThemeIcon('remote', green),
     color: green,
   });
 
   // VS Code has no event for a terminal rename, so the name is polled.
-  function sessionIdFor(terminalName: string): string {
-    const safe =
-      terminalName === name ? '' : terminalName.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
-    return safe ? `tether-${safe}-${stamp}` : `tether-${stamp}`;
-  }
-
   async function renameSession(want: string): Promise<void> {
     const conn = shellConn && !shellConn.closed ? shellConn : getConn();
     if (!conn || conn.closed) return;
@@ -400,8 +394,8 @@ export function openRemoteTerminal(
   }
 
   nameTimer = setInterval(() => {
-    if (stopped || mux === 'none' || renameInFlight) return;
-    const want = sessionIdFor(terminal.name);
+    if (stopped || external || mux === 'none' || renameInFlight) return;
+    const want = sessionNameFor(terminal.name, []);
     if (want === sessionId || want === renameFailedFor) return;
     renameInFlight = renameSession(want).finally(() => {
       renameInFlight = undefined;
@@ -427,7 +421,7 @@ export function openRemoteTerminal(
       const id = sessionId;
       release(false);
       try {
-        if (conn && !conn.closed && m !== 'none') {
+        if (conn && !conn.closed && m !== 'none' && !external) {
           if (m === 'tmux') {
             await conn.exec(
               `tmux -L ${shellQuote(TMUX_SOCKET)} kill-session -t ${shellQuote(id)} 2>/dev/null || true`,
@@ -445,7 +439,7 @@ export function openRemoteTerminal(
   return handle;
 }
 
-/** A tmux session of ours that is already running on the server. */
+/** A tmux session that is already running on the server. */
 export interface RunningSession {
   id: string;
   /** Unix seconds. */
@@ -456,28 +450,39 @@ export interface RunningSession {
   running: string;
   /** Last command typed in the session, when the prompt hook recorded one. */
   last: string;
+  /** Started by the user on their own tmux server, not by Tether. */
+  external: boolean;
 }
 
 const FIELD = '<|>';
+const OTHER_SERVER = '@@default@@';
 
-/** Lists the tmux sessions Tether left on the server, newest first. Empty without tmux or on any error. */
+/** Lists tmux sessions on the server: Tether's own, then those on the user's default tmux server. */
 export async function listRemoteSessions(conn: Connection): Promise<RunningSession[]> {
   try {
-    const fmt = ['#{session_name}', '#{session_created}', '#{session_attached}', '#{pane_current_command}', '#{@tether_last}'];
-    const r = await conn.exec(
-      `tmux -L ${shellQuote(TMUX_SOCKET)} list-sessions -F ${shellQuote(fmt.join(FIELD))} 2>/dev/null`,
+    const fmt = shellQuote(
+      ['#{session_name}', '#{session_created}', '#{session_attached}', '#{pane_current_command}', '#{@tether_last}'].join(FIELD),
     );
-    if (r.code !== 0) return [];
+    const r = await conn.exec(
+      `tmux -L ${shellQuote(TMUX_SOCKET)} list-sessions -F ${fmt} 2>/dev/null; echo ${OTHER_SERVER}; ` +
+        `env -u TMUX tmux list-sessions -F ${fmt} 2>/dev/null`,
+    );
     const found: RunningSession[] = [];
+    let external = false;
     for (const line of r.stdout.toString('utf8').split('\n')) {
+      if (line === OTHER_SERVER) {
+        external = true;
+        continue;
+      }
       const [id, created, attached, running, ...rest] = line.split(FIELD);
-      if (!id?.startsWith('tether-')) continue;
+      if (!id) continue;
       found.push({
         id,
         created: Number(created) || 0,
         attached: Number(attached) || 0,
         running: running ?? '',
         last: rest.join(FIELD),
+        external,
       });
     }
     return found.sort((a, b) => b.created - a.created);
@@ -486,10 +491,15 @@ export async function listRemoteSessions(conn: Connection): Promise<RunningSessi
   }
 }
 
-/** Splits `tether-<name>-<timestamp>`; undefined for names from older versions. */
-function parseSessionId(id: string): { stamp: string; label: string } | undefined {
-  const m = /^tether-(?:(.*)-)?(\d{8}-\d{6}(?:-\d+)?)$/.exec(id);
-  return m ? { stamp: m[2], label: m[1] ?? '' } : undefined;
+/**
+ * A tmux-safe session name from a terminal name, made unique among `taken` with -2, -3, ...
+ * tmux rejects `.` and `:` in names, and spaces are awkward in `tmux attach -t`.
+ */
+export function sessionNameFor(terminalName: string, taken: readonly string[]): string {
+  const base = terminalName.replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '') || 'terminal';
+  let name = base;
+  for (let i = 2; taken.includes(name); i++) name = `${base}-${i}`;
+  return name;
 }
 
 async function pickMultiplexer(conn: Connection): Promise<Multiplexer> {
@@ -513,19 +523,6 @@ async function pickMultiplexer(conn: Connection): Promise<Multiplexer> {
   return 'none';
 }
 
-let lastStamp = '';
-let stampRepeat = 0;
-
-/** Local time as YYYYMMDD-HHMMSS, with a counter when two terminals open in the same second. */
-function uniqueStamp(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
-  const base = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-  stampRepeat = base === lastStamp ? stampRepeat + 1 : 0;
-  lastStamp = base;
-  return stampRepeat ? `${base}-${stampRepeat + 1}` : base;
-}
-
 function renameCommand(mux: Multiplexer, from: string, to: string): string {
   if (mux === 'tmux') {
     return `tmux -L ${shellQuote(TMUX_SOCKET)} rename-session -t ${shellQuote(from)} ${shellQuote(to)}`;
@@ -543,8 +540,8 @@ function buildShellCommand(
   remoteDir: string,
   mux: Multiplexer,
   sessionId: string,
-  rcPath: string,
-  panePath: string,
+  scripts: { rcPath: string; panePath: string } | undefined,
+  external: boolean,
 ): string {
   // tmux locks UTF-8 and glyph width to the locale of the client that starts
   // it. OpenSSH forwards LANG from an interactive shell; this exec channel
@@ -556,7 +553,9 @@ function buildShellCommand(
     'stty iutf8 2>/dev/null || true',
     'export PATH="$HOME/.local/bin:$PATH"',
     `cd -- ${shellQuote(remoteDir)} || exit 1`,
-    launchLine(mux, sessionId, rcPath, panePath),
+    external || !scripts
+      ? `exec env -u TMUX tmux -u attach-session -t ${shellQuote(sessionId)}`
+      : launchLine(mux, sessionId, scripts.rcPath, scripts.panePath),
   ];
   return `exec /bin/sh -c ${shellQuote(lines.join('\n'))}`;
 }
@@ -655,9 +654,6 @@ function tmuxLaunch(sessionId: string, panePath: string): string {
     'set -g mouse on',
     'EOF',
     'chmod 600 "$_tether_cfg"',
-    `if [ -S "$_tether_sockdir/default" ] && tmux has-session -t ${id} 2>/dev/null; then`,
-    `  tmux kill-session -t ${id} 2>/dev/null || true`,
-    'fi',
     `if [ -S "$_tether_sockdir/${TMUX_SOCKET}" ]; then`,
     `  v=$(tmux -L ${sock} show-options -s terminal-overrides 2>/dev/null || true)`,
     '  case "$v" in',
