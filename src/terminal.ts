@@ -534,7 +534,7 @@ function tmuxLaunch(sessionId: string, panePath: string): string {
   // the client. A set-option on the default server is too late once that server
   // has cached xterm-256color with smcup. Mouse mode makes the wheel a mouse
   // event that tmux turns into copy-mode scrolling, whatever the host terminal
-  // does with the alternate screen. It is also set after start-server because
+  // does with the alternate screen. It is also set on a running server because
   // the config file is only read when the server starts.
   return [
     '_tether_sockdir="${TMUX_TMPDIR:-${TMPDIR:-/tmp}}/tmux-$(id -u)"',
@@ -557,12 +557,12 @@ function tmuxLaunch(sessionId: string, panePath: string): string {
     '      ;;',
     '  esac',
     'fi',
-    `if [ ! -S "$_tether_sockdir/${TMUX_SOCKET}" ]; then`,
-    `  tmux -L ${sock} -f "$_tether_cfg" start-server || exit 1`,
-    'fi',
+    // A server that is already running keeps its options; make sure the wheel setting is on.
     `tmux -L ${sock} set-option -g mouse on 2>/dev/null || true`,
     // -A attaches if the session already exists (the pane command runs only for a new one).
-    `exec tmux -L ${sock} -u new-session -A -s ${id} /bin/sh ${pane}`,
+    // -f is read only by the command that starts the server, so it goes here: a separate
+    // `start-server` exits at once (no sessions) and the server started afterwards has no config.
+    `exec tmux -L ${sock} -f "$_tether_cfg" -u new-session -A -s ${id} /bin/sh ${pane}`,
   ].join('\n');
 }
 
