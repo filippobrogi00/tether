@@ -1,6 +1,6 @@
 ## A terminal on the server
 
-**Tether: Remote Terminal** opens a terminal that runs on the server, already inside your project folder, on its own SSH connection. When tmux or screen is available, the session stays alive and this panel reattaches if the connection drops. Disconnect or close asks **Terminate** or **Keep alive**.
+**Tether: Remote Terminal** opens a terminal that runs on the server, already inside your project folder, on its own SSH connection. When tmux or screen is available, the session stays alive and this panel reattaches if the connection drops, and opening another terminal offers the sessions that are still running. Disconnect or close asks **Terminate** or **Keep alive**.
 
 Files that a command creates or changes on the server are copied back shortly after the command runs.
 

@@ -69,7 +69,7 @@ All under **Tether** in the Command Palette; most also live in the status-bar me
 | **Storage Used…** | Total size and file count of the synced files on this computer and on each connected server. They match when everything is synced; otherwise the difference is shown. Ignored files and files over the size limit are not counted. |
 | **Roll Back…** | Choose **Local** or **Remote**, then a backup: Local first, or one row per connected server, each listing its backups by date. Files that sync replaced or deleted since then come back, files it created are removed, and the next sync carries the result to the other side. What the rollback replaces is backed up first. |
 | **Compare Backups…** | Pick a backup, then compare its files with this computer's current files or with another backup (of Local or of a server) in the diff editor. |
-| **Remote Terminal** | Shell on a paired server (pick the host when several are connected). |
+| **Remote Terminal** | Shell on a paired server (pick the host when several are connected). With tmux or screen the session is named `tether-<timestamp>` (list them with `tmux -L tether ls`); renaming the terminal in VS Code renames it to `tether-<name>-<timestamp>`. If sessions are already running on that server, a picker offers to attach to one (with its last command) or start a new one. |
 | **Toggle Remote View** | Show or hide a second Explorer root over the remote folder. With several servers, pick which to open; already-open ones are not opened again. Hiding the last root restores your original single-folder workspace. |
 | **Upload… / Download…** | One-shot copy of chosen paths. |
 | **Relay…** | Copy or move between two remote locations. |

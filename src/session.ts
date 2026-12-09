@@ -14,7 +14,7 @@ import { remoteRemove } from './core/transfer';
 import { ConflictPolicy, Logger, SyncResult } from './core/types';
 import { VscodePrompter } from './prompter';
 import { TETHER_SCHEME } from './remoteFs';
-import { confirmRemoteTerminals, openRemoteTerminal, RemoteTerminalHandle } from './terminal';
+import { confirmRemoteTerminals, listRemoteSessions, openRemoteTerminal, RemoteTerminalHandle } from './terminal';
 
 export type SessionState = 'connecting' | 'syncing' | 'idle' | 'conflicts' | 'error' | 'offline' | 'paused' | 'stopped';
 
@@ -1071,9 +1071,14 @@ export class Session implements vscode.Disposable {
       return;
     }
     this.lastTerminalTarget = peer.ref.target;
-    const n = (this.terminalCounts.get(peer.ref.target) ?? 0) + 1;
-    this.terminalCounts.set(peer.ref.target, n);
-    const name = n === 1 ? peer.ref.target : `${peer.ref.target} #${n}`;
+    const attach = await this.pickRunningSession(peer);
+    if (attach === null) return;
+    let name = peer.ref.target;
+    if (!attach) {
+      const n = (this.terminalCounts.get(peer.ref.target) ?? 0) + 1;
+      this.terminalCounts.set(peer.ref.target, n);
+      if (n > 1) name = `${peer.ref.target} #${n}`;
+    }
     const handle = openRemoteTerminal(
       () => peer.conn,
       () =>
@@ -1085,14 +1090,7 @@ export class Session implements vscode.Disposable {
       peer.remoteRoot,
       name,
       () => this.nudge(),
-      {
-        sessionId: `tether-${crypto
-          .createHash('sha1')
-          .update(`${peer.ref.target}\0${peer.remoteRoot}\0${n}`)
-          .digest('hex')
-          .slice(0, 10)}`,
-        log: (m) => this.shared.log.info(m),
-      },
+      { log: (m) => this.shared.log.info(m), attach },
     );
     this.remoteTerminals.push(handle);
     this.disposables.push(
@@ -1103,6 +1101,36 @@ export class Session implements vscode.Disposable {
       }),
     );
     handle.terminal.show();
+  }
+
+  /**
+   * Asks whether to join a tmux session already running on the server. Returns its name,
+   * undefined for a new terminal, or null when the user cancelled.
+   */
+  private async pickRunningSession(peer: RemotePeer): Promise<string | undefined | null> {
+    const running = peer.conn ? await listRemoteSessions(peer.conn) : [];
+    if (!running.length) return undefined;
+    type Item = vscode.QuickPickItem & { id?: string };
+    const shells = new Set(['bash', 'zsh', 'sh', 'dash', 'fish', 'ash']);
+    const items: Item[] = [
+      { label: '$(add) New terminal', description: 'start a new session' },
+      { label: `Running on ${peer.ref.target}`, kind: vscode.QuickPickItemKind.Separator },
+      ...running.map((r): Item => {
+        const busy = r.running && !shells.has(r.running);
+        const detail = [r.last && `last command: ${r.last}`, busy && `running: ${r.running}`].filter(Boolean).join(' · ');
+        return {
+          label: `${busy ? '$(play)' : '$(terminal)'} ${r.id}`,
+          description: `${r.attached ? `${r.attached} attached · ` : ''}started ${new Date(r.created * 1000).toLocaleString()}`,
+          detail: detail || undefined,
+          id: r.id,
+        };
+      }),
+    ];
+    const picked = await vscode.window.showQuickPick(items, {
+      title: `Terminals already running on ${peer.ref.target}`,
+      placeHolder: 'Attach to a running session, or start a new one',
+    });
+    return picked ? picked.id : null;
   }
 
   private async pickTerminalPeer(): Promise<RemotePeer | undefined> {

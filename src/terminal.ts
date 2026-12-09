@@ -1,4 +1,3 @@
-import * as crypto from 'crypto';
 import { StringDecoder } from 'string_decoder';
 import type { ClientChannel } from 'ssh2';
 import * as vscode from 'vscode';
@@ -43,7 +42,7 @@ export function openRemoteTerminal(
   remoteDir: string,
   name: string,
   onCommand: () => void,
-  opts?: { sessionId?: string; log?: (m: string) => void },
+  opts?: { log?: (m: string) => void; attach?: string },
 ): RemoteTerminalHandle {
   const output = new vscode.EventEmitter<string>();
   const closed = new vscode.EventEmitter<number | void>();
@@ -61,8 +60,13 @@ export function openRemoteTerminal(
   let warnedShared = false;
   let retry = 0;
   let retryTimer: NodeJS.Timeout | undefined;
+  let nameTimer: NodeJS.Timeout | undefined;
   let inputBuf = '';
-  const sessionId = opts?.sessionId || makeSessionId(name, remoteDir);
+  const resumed = opts?.attach ? parseSessionId(opts.attach) : undefined;
+  const stamp = resumed?.stamp ?? uniqueStamp();
+  let sessionId = opts?.attach ?? `tether-${stamp}`;
+  let renameInFlight: Promise<void> | undefined;
+  let renameFailedFor = '';
 
   const log = (m: string) => opts?.log?.(m);
 
@@ -276,6 +280,8 @@ export function openRemoteTerminal(
             : 'Remote terminal prompt: built-in path/git.',
         );
       }
+      await renameInFlight;
+      if (stopped || !shellConn || shellConn.closed) return;
       const { rcPath, panePath } = await writePromptScripts(shellConn, sessionId, useStarship);
       if (stopped) return;
       const cmd = buildShellCommand(remoteDir, mux, sessionId, rcPath, panePath);
@@ -316,6 +322,7 @@ export function openRemoteTerminal(
     stopped = true;
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = undefined;
+    clearInterval(nameTimer);
     const ch = channel;
     channel = undefined;
     channelGen++;
@@ -361,15 +368,51 @@ export function openRemoteTerminal(
 
   const green = new vscode.ThemeColor('testing.iconPassed');
   const terminal = vscode.window.createTerminal({
-    name,
+    name: resumed?.label || name,
     pty,
     iconPath: new vscode.ThemeIcon('remote', green),
     color: green,
   });
 
+  // VS Code has no event for a terminal rename, so the name is polled.
+  function sessionIdFor(terminalName: string): string {
+    const safe =
+      terminalName === name ? '' : terminalName.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+    return safe ? `tether-${safe}-${stamp}` : `tether-${stamp}`;
+  }
+
+  async function renameSession(want: string): Promise<void> {
+    const conn = shellConn && !shellConn.closed ? shellConn : getConn();
+    if (!conn || conn.closed) return;
+    try {
+      const r = await conn.exec(renameCommand(mux, sessionId, want));
+      if (r.code === 0) {
+        log(`Renamed ${mux} session ${sessionId} to ${want}`);
+        sessionId = want;
+      } else {
+        renameFailedFor = want;
+        log(`Could not rename ${mux} session ${sessionId} to ${want}`);
+      }
+    } catch (err) {
+      renameFailedFor = want;
+      log(`Could not rename ${mux} session ${sessionId}: ${(err as Error).message}`);
+    }
+  }
+
+  nameTimer = setInterval(() => {
+    if (stopped || mux === 'none' || renameInFlight) return;
+    const want = sessionIdFor(terminal.name);
+    if (want === sessionId || want === renameFailedFor) return;
+    renameInFlight = renameSession(want).finally(() => {
+      renameInFlight = undefined;
+    });
+  }, 2000);
+
   const handle: RemoteTerminalHandle = {
     name,
-    sessionId,
+    get sessionId() {
+      return sessionId;
+    },
     get mux() {
       return mux;
     },
@@ -402,6 +445,53 @@ export function openRemoteTerminal(
   return handle;
 }
 
+/** A tmux session of ours that is already running on the server. */
+export interface RunningSession {
+  id: string;
+  /** Unix seconds. */
+  created: number;
+  /** Clients attached to it right now. */
+  attached: number;
+  /** Foreground process of its active pane. */
+  running: string;
+  /** Last command typed in the session, when the prompt hook recorded one. */
+  last: string;
+}
+
+const FIELD = '<|>';
+
+/** Lists the tmux sessions Tether left on the server, newest first. Empty without tmux or on any error. */
+export async function listRemoteSessions(conn: Connection): Promise<RunningSession[]> {
+  try {
+    const fmt = ['#{session_name}', '#{session_created}', '#{session_attached}', '#{pane_current_command}', '#{@tether_last}'];
+    const r = await conn.exec(
+      `tmux -L ${shellQuote(TMUX_SOCKET)} list-sessions -F ${shellQuote(fmt.join(FIELD))} 2>/dev/null`,
+    );
+    if (r.code !== 0) return [];
+    const found: RunningSession[] = [];
+    for (const line of r.stdout.toString('utf8').split('\n')) {
+      const [id, created, attached, running, ...rest] = line.split(FIELD);
+      if (!id?.startsWith('tether-')) continue;
+      found.push({
+        id,
+        created: Number(created) || 0,
+        attached: Number(attached) || 0,
+        running: running ?? '',
+        last: rest.join(FIELD),
+      });
+    }
+    return found.sort((a, b) => b.created - a.created);
+  } catch {
+    return [];
+  }
+}
+
+/** Splits `tether-<name>-<timestamp>`; undefined for names from older versions. */
+function parseSessionId(id: string): { stamp: string; label: string } | undefined {
+  const m = /^tether-(?:(.*)-)?(\d{8}-\d{6}(?:-\d+)?)$/.exec(id);
+  return m ? { stamp: m[2], label: m[1] ?? '' } : undefined;
+}
+
 async function pickMultiplexer(conn: Connection): Promise<Multiplexer> {
   if (conn.caps.tmux === undefined) {
     try {
@@ -423,9 +513,30 @@ async function pickMultiplexer(conn: Connection): Promise<Multiplexer> {
   return 'none';
 }
 
-function makeSessionId(name: string, remoteDir: string): string {
-  const hash = crypto.createHash('sha1').update(`${name}\0${remoteDir}`).digest('hex').slice(0, 10);
-  return `tether-${hash}`;
+let lastStamp = '';
+let stampRepeat = 0;
+
+/** Local time as YYYYMMDD-HHMMSS, with a counter when two terminals open in the same second. */
+function uniqueStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  const base = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  stampRepeat = base === lastStamp ? stampRepeat + 1 : 0;
+  lastStamp = base;
+  return stampRepeat ? `${base}-${stampRepeat + 1}` : base;
+}
+
+function renameCommand(mux: Multiplexer, from: string, to: string): string {
+  if (mux === 'tmux') {
+    return `tmux -L ${shellQuote(TMUX_SOCKET)} rename-session -t ${shellQuote(from)} ${shellQuote(to)}`;
+  }
+  // The launch line keys a one-time "replace old session" marker on the session name; move it with the name.
+  const mark = '"${TMPDIR:-/tmp}/tether-screen-$(id -u)-"';
+  return (
+    `screen -S ${shellQuote(from)} -X sessionname ${shellQuote(to)} && ` +
+    `mv -f ${mark}${shellQuote(from)}.ok ${mark}${shellQuote(to)}.ok 2>/dev/null; ` +
+    `screen -ls 2>/dev/null | grep -q ${shellQuote('.' + to)}`
+  );
 }
 
 function buildShellCommand(
@@ -736,6 +847,8 @@ function promptRcBody(useStarship: boolean, rcPath: string): string {
     '',
   );
 
+  lines.push(...lastCommandHookLines());
+
   if (useStarship) {
     lines.push(
       'if command -v starship >/dev/null 2>&1; then',
@@ -758,6 +871,36 @@ function promptRcBody(useStarship: boolean, rcPath: string): string {
   // Built-in prompt: path, git branch, +staged !dirty ?untracked (starship-like).
   lines.push(...builtinPromptLines());
   return lines.join('\n');
+}
+
+/** Records the last command typed in a tmux pane as the session option @tether_last, for the session picker. */
+function lastCommandHookLines(): string[] {
+  return [
+    'if [ -n "${TMUX-}" ]; then',
+    '  _tether_note() {',
+    '    [ -n "$1" ] || return 0',
+    '    _tether_n=$(printf "%s" "$1" | tr "\\t\\n" "  " | cut -c1-200)',
+    '    ( tmux set-option -q @tether_last "$_tether_n" >/dev/null 2>&1 & )',
+    '  }',
+    '  if [ -n "${BASH_VERSION-}" ]; then',
+    '    _tether_hist() {',
+    '      local h n',
+    '      h=$(HISTTIMEFORMAT= history 1 2>/dev/null) || return 0',
+    '      h=${h#"${h%%[![:space:]]*}"}',
+    '      n=${h%%[[:space:]]*}',
+    '      [ -n "$n" ] && [ "$n" != "${_tether_hist_n-}" ] || return 0',
+    '      _tether_hist_n=$n',
+    '      h=${h#"$n"}',
+    '      _tether_note "${h#"${h%%[![:space:]]*}"}"',
+    '    }',
+    '    PROMPT_COMMAND="_tether_hist${PROMPT_COMMAND:+;$PROMPT_COMMAND}"',
+    '  elif [ -n "${ZSH_VERSION-}" ]; then',
+    '    _tether_zsh_note() { _tether_note "$1"; }',
+    '    autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook preexec _tether_zsh_note',
+    '  fi',
+    'fi',
+    '',
+  ];
 }
 
 function builtinPromptLines(): string[] {
